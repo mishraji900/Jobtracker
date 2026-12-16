@@ -195,19 +195,33 @@ async function callGemini(prompt: string, schema: unknown): Promise<Record<strin
 
   let lastStatus = 500;
   let lastBody = "";
-  for (const model of models) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-          body: payload,
-        }
-      );
+  for (let mIdx = 0; mIdx < models.length; mIdx++) {
+    const model = models[mIdx];
+    const maxAttempts = mIdx === 0 ? 2 : 1;
+    const timeoutMs = mIdx === 0 ? 22000 : 12000;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+            body: payload,
+            signal: AbortSignal.timeout(timeoutMs),
+          }
+        );
+      } catch (err) {
+        lastStatus = 504;
+        lastBody = err instanceof Error ? err.message : String(err);
+        break;
+      }
       if (res.ok) {
         const data = await res.json();
         const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) {
+          throw new Error("Gemini returned an empty response.");
+        }
         return JSON.parse(rawText);
       }
       lastStatus = res.status;
@@ -215,7 +229,9 @@ async function callGemini(prompt: string, schema: unknown): Promise<Record<strin
       if (res.status !== 429 && res.status !== 503) {
         throw new Error(`Gemini HTTP ${res.status}: ${lastBody.slice(0, 300)}`);
       }
-      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 1000));
+      }
     }
   }
   throw new Error(`Gemini HTTP ${lastStatus}: ${lastBody.slice(0, 300)}`);
@@ -304,6 +320,31 @@ function detectAts(careersUrl: string): { type: string; slug: string; host?: str
   return null;
 }
 
+async function readLimitedText(res: Response, maxBytes: number): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return (await res.text()).slice(0, maxBytes);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      const take = Math.min(value.byteLength, maxBytes - total);
+      chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+      total += take;
+    }
+  } finally {
+    reader.cancel().catch(() => undefined);
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
 async function probeAts(careersUrl: string): Promise<{ type: string; slug: string; host?: string } | null> {
   const direct = detectAts(careersUrl);
   if (direct) return direct;
@@ -313,7 +354,7 @@ async function probeAts(careersUrl: string): Promise<{ type: string; slug: strin
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return null;
-    const html = (await res.text()).slice(0, 250000);
+    const html = await readLimitedText(res, 65536);
     const embedMatches = html.match(
       /https?:\/\/(?:(?:boards|job-boards(?:\.eu)?)\.greenhouse\.io|jobs(?:\.eu)?\.lever\.co|jobs\.ashbyhq\.com|apply\.workable\.com)[^\s"'<>]+/gi
     );
@@ -354,8 +395,9 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
   }
 
   if (ats.type === "lever") {
-    const r = await fetch(`https://${ats.host}/v0/postings/${encodeURIComponent(ats.slug)}?mode=json`, {
-      signal: AbortSignal.timeout(4500),
+    // Cap Lever feed to 40 postings so huge boards don't download 3+ MB or exceed Edge limits.
+    const r = await fetch(`https://${ats.host}/v0/postings/${encodeURIComponent(ats.slug)}?mode=json&limit=40`, {
+      signal: AbortSignal.timeout(9000),
     });
     if (!r.ok) return [];
     const list = await r.json();
@@ -545,23 +587,26 @@ Deno.serve(async (req) => {
       }
     }
 
-    // Also include recent (last 7 days) shared jobs from public.jobs matching user's non-ATS company names or telegram.
-    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    const sharedRes = await sbRest(
-      supabaseUrl,
-      serviceKey,
-      `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&select=id,hash,source,company,title,location,url,description,posted_at&order=fetched_at.desc&limit=100`
-    );
-    const sharedRaw = await sharedRes.json();
-    const sharedJobs = Array.isArray(sharedRaw) ? (sharedRaw as JobItem[]) : [];
-    const companyNames = new Set(companies.map((c) => c.name.toLowerCase().trim()));
-    const hasTg = channels.length > 0;
-    for (const sj of sharedJobs) {
-      if (
-        companyNames.has(sj.company.toLowerCase().trim()) ||
-        (hasTg && sj.source === "telegram")
-      ) {
-        fetchedJobs.push(sj);
+    // Query recent (last 7 days) shared jobs scoped to user's companies/telegram so huge boards don't starve others.
+    const orFilters: string[] = [];
+    for (const c of companies.slice(0, 20)) {
+      const safe = c.name.trim().replace(/[%*()"',]/g, "");
+      if (safe) orFilters.push(`company.ilike."${safe}"`);
+    }
+    if (channels.length > 0) {
+      orFilters.push("source.eq.telegram");
+    }
+    if (orFilters.length > 0) {
+      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      const sharedRes = await sbRest(
+        supabaseUrl,
+        serviceKey,
+        `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&or=${encodeURIComponent(`(${orFilters.join(",")})`)}&select=id,hash,source,company,title,location,url,description,posted_at&order=fetched_at.desc&limit=120`
+      );
+      if (sharedRes.ok) {
+        const sharedRaw = await sharedRes.json();
+        const sharedJobs = Array.isArray(sharedRaw) ? (sharedRaw as JobItem[]) : [];
+        fetchedJobs.push(...sharedJobs);
       }
     }
 
@@ -618,26 +663,40 @@ Deno.serve(async (req) => {
       })
     );
 
-    const jobRows = survivors.map((s) => ({
-      hash: s.hash,
-      source: s.job.source,
-      company: s.job.company,
-      title: s.job.title,
-      location: s.job.location || "",
-      url: s.job.url,
-      description: s.job.description || "",
-      posted_at: sanitizePostedAt(s.job.posted_at),
-    }));
-    const upsertJobsRes = await sbRest(supabaseUrl, serviceKey, "jobs?on_conflict=hash", {
-      method: "POST",
-      headers: { Prefer: "resolution=merge-duplicates,return=representation" },
-      body: JSON.stringify(jobRows),
-    });
-    if (!upsertJobsRes.ok) {
-      throw new Error(`Supabase jobs upsert failed: ${await upsertJobsRes.text()}`);
+    const hashToId = new Map<string, string>();
+    const newJobSurvivors: typeof survivors = [];
+    for (const s of survivors) {
+      if (s.job.id) {
+        hashToId.set(s.hash, s.job.id);
+      } else {
+        newJobSurvivors.push(s);
+      }
     }
-    const savedJobs = (await upsertJobsRes.json()) as Array<{ id: string; hash: string }>;
-    const hashToId = new Map(savedJobs.map((r) => [r.hash, r.id]));
+
+    if (newJobSurvivors.length > 0) {
+      const jobRows = newJobSurvivors.map((s) => ({
+        hash: s.hash,
+        source: s.job.source,
+        company: s.job.company,
+        title: s.job.title,
+        location: s.job.location || "",
+        url: s.job.url,
+        description: s.job.description || "",
+        posted_at: sanitizePostedAt(s.job.posted_at),
+      }));
+      const upsertJobsRes = await sbRest(supabaseUrl, serviceKey, "jobs?on_conflict=hash", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+        body: JSON.stringify(jobRows),
+      });
+      if (!upsertJobsRes.ok) {
+        throw new Error(`Supabase jobs upsert failed: ${await upsertJobsRes.text()}`);
+      }
+      const savedJobs = (await upsertJobsRes.json()) as Array<{ id: string; hash: string }>;
+      for (const r of savedJobs) {
+        hashToId.set(r.hash, r.id);
+      }
+    }
 
     const jobIds = Array.from(hashToId.values());
     let existingRows: Array<{ job_id: string }> = [];
@@ -652,10 +711,13 @@ Deno.serve(async (req) => {
     }
     const alreadyScored = new Set(existingRows.map((r) => r.job_id));
 
-    const toScore = survivors.filter((s) => {
-      const jid = hashToId.get(s.hash);
-      return jid && !alreadyScored.has(jid);
-    });
+    // Score at most 10 unscored finalists per click so Gemini returns reliably in <10s.
+    const toScore = survivors
+      .filter((s) => {
+        const jid = hashToId.get(s.hash);
+        return jid && !alreadyScored.has(jid);
+      })
+      .slice(0, 10);
 
     const matchesToUpsert: Array<Record<string, unknown>> = [];
     const seenMatchJobIds = new Set<string>();

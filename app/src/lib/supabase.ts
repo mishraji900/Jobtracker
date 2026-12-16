@@ -40,12 +40,19 @@ export async function extractEdgeFunctionError(fnErr: unknown, fallback: string)
       if (ctx.status === 546) {
         return "Supabase Edge Function hit Free Tier CPU/memory limit (546). Ensure the latest lightweight scan-user function is deployed.";
       }
-      const errJson = await ctx.json();
-      const msg = errJson?.error ?? errJson?.message ?? errJson?.msg;
-      if (msg) detail = String(msg);
+      const rawText = await ctx.text();
+      try {
+        const errJson = JSON.parse(rawText);
+        const msg = errJson?.error ?? errJson?.message ?? errJson?.msg;
+        if (msg) return String(msg);
+      } catch {
+        // Non-JSON error body from gateway or runtime
+      }
+      if (rawText.trim()) return `HTTP ${ctx.status}: ${rawText.trim().slice(0, 220)}`;
+      if (ctx.status) return `Edge Function failed with HTTP ${ctx.status}.`;
     }
   } catch {
-    // Ignore non-JSON error body
+    // Ignore body read failure
   }
   return detail || fallback;
 }
