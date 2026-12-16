@@ -8,6 +8,23 @@ import { extractEdgeFunctionError, supabase } from "@/lib/supabase";
 import type { MatchRow } from "@/types";
 
 const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTO_SCAN_INTERVAL_MS = 15 * 60 * 1000;
+const AUTO_POLL_MS = 30 * 1000;
+const CLOUD_POLL_MS = 10 * 1000;
+const CLOUD_WAIT_MS = 90 * 1000;
+const MAX_AUTO_BATCHES = 8;
+
+function ProgressBar({ percent, tone = "primary" }: { percent: number; tone?: "primary" | "emerald" }) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  return (
+    <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+      <div
+        className={`h-full transition-all duration-300 ${tone === "emerald" ? "bg-emerald-600" : "bg-primary"}`}
+        style={{ width: `${clamped}%` }}
+      />
+    </div>
+  );
+}
 
 export function MatchesScreen({ userId }: { userId: string }) {
   const [matches, setMatches] = useState<MatchRow[]>([]);
@@ -17,18 +34,16 @@ export function MatchesScreen({ userId }: { userId: string }) {
   const [savedMinScore, setSavedMinScore] = useState(80);
   const [savingScore, setSavingScore] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState<{ pct: number; label: string } | null>(null);
+  const [cloudScanStartedAt, setCloudScanStartedAt] = useState<number | null>(null);
+  const [lastRunAt, setLastRunAt] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [scoreNotice, setScoreNotice] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const refreshTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
-    };
-  }, []);
+  const lastRunBeforeCloudRef = useRef<string | null>(null);
 
   const loadMatches = useCallback(async () => {
     const sevenDaysAgo = new Date(Date.now() - ONE_WEEK_MS).toISOString();
@@ -53,61 +68,145 @@ export function MatchesScreen({ userId }: { userId: string }) {
     setLoading(false);
   }, [userId]);
 
+  const loadRunStatus = useCallback(async () => {
+    try {
+      const { data } = await supabase.functions.invoke("scan-user", { body: { action: "status" } });
+      if (data?.last_run_at) {
+        const nextRunAt = String(data.last_run_at);
+        setLastRunAt(nextRunAt);
+        if (lastRunBeforeCloudRef.current && nextRunAt > lastRunBeforeCloudRef.current) {
+          lastRunBeforeCloudRef.current = null;
+          setCloudScanStartedAt(null);
+        }
+      }
+    } catch {
+      // Non-fatal if status check is temporarily unavailable
+    }
+  }, []);
+
   useEffect(() => {
     loadMatches();
-  }, [loadMatches]);
+    loadRunStatus();
+  }, [loadMatches, loadRunStatus]);
+
+  // Auto-refresh matches & schedule status periodically (every 30s normally, 10s during active cloud scan).
+  useEffect(() => {
+    const intervalMs = cloudScanStartedAt ? CLOUD_POLL_MS : AUTO_POLL_MS;
+    const id = window.setInterval(() => {
+      loadMatches().catch(() => undefined);
+      loadRunStatus().catch(() => undefined);
+    }, intervalMs);
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        loadMatches().catch(() => undefined);
+        loadRunStatus().catch(() => undefined);
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [cloudScanStartedAt, loadMatches, loadRunStatus]);
+
+  // Smoothly update countdown/progress bars and clear expired cloud wait indicator.
+  useEffect(() => {
+    const tickMs = cloudScanStartedAt ? 1000 : 5000;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (cloudScanStartedAt && now - cloudScanStartedAt > 120000) {
+        setCloudScanStartedAt(null);
+      }
+    }, tickMs);
+    return () => window.clearInterval(id);
+  }, [cloudScanStartedAt]);
 
   async function handleScanNow() {
     setScanning(true);
     setScanNotice(null);
     setError(null);
+    setScanProgress({ pct: 15, label: "Fetching live ATS, Telegram channels, and public.jobs..." });
     try {
-      const { data, error: fnErr } = await supabase.functions.invoke("scan-user", {
-        body: { action: "scan_now" },
-      });
-      if (fnErr) {
-        throw new Error(await extractEdgeFunctionError(fnErr, "Instant scan failed."));
+      let totalAboveMin = 0;
+      let totalStored = 0;
+      let bestScore = 0;
+      let totalTgNotified = 0;
+      let firstData: Record<string, unknown> | null = null;
+      let remaining = 0;
+
+      for (let batchIdx = 0; batchIdx < MAX_AUTO_BATCHES; batchIdx++) {
+        const isFirst = batchIdx === 0;
+        if (!isFirst) {
+          setScanProgress({
+            pct: Math.min(90, 30 + batchIdx * 15),
+            label: `Scoring batch ${batchIdx + 1} (${remaining} candidate(s) left in public.jobs)...`,
+          });
+        }
+        const { data, error: fnErr } = await supabase.functions.invoke("scan-user", {
+          body: {
+            action: "scan_now",
+            skip_dispatch: !isFirst,
+            skip_live_fetch: !isFirst,
+          },
+        });
+        if (fnErr) {
+          throw new Error(await extractEdgeFunctionError(fnErr, "Instant scan failed."));
+        }
+        if (data?.error) throw new Error(String(data.error));
+        if (isFirst) firstData = data as Record<string, unknown>;
+
+        totalAboveMin += Number(data?.matches_saved ?? 0);
+        totalStored += Number(data?.matches_stored ?? 0);
+        bestScore = Math.max(bestScore, Number(data?.best_score ?? 0));
+        totalTgNotified += Number(data?.telegram_notified ?? 0);
+        remaining = Number(data?.remaining_unscored ?? 0);
+        await loadMatches();
+
+        if (remaining <= 0 || Number(data?.prefiltered_count ?? 0) === 0) {
+          break;
+        }
       }
-      if (data?.error) throw new Error(String(data.error));
-      await loadMatches();
+
+      setScanProgress({ pct: 100, label: "Instant scan complete." });
+      const data = firstData ?? {};
+      const companiesChecked = Number(data.companies_checked ?? 0);
+      const atsLive = Number(data.ats_live_count ?? 0);
+      const nonAts = Number(data.non_ats_skipped ?? 0);
+      const channelsChecked = Number(data.channels_checked ?? 0);
       const sitesPart =
-        typeof data?.companies_checked === "number"
-          ? `Checked ${data.companies_checked} site(s) (${data.ats_live_count ?? 0} live, ${data.non_ats_skipped ?? 0} browser-queued)${data.channels_checked > 0 ? ` + ${data.channels_checked} TG channel(s)` : ""}. `
+        typeof data.companies_checked === "number"
+          ? `Checked ${companiesChecked} site(s) (${atsLive} live, ${nonAts} browser-queued)${channelsChecked > 0 ? ` + ${channelsChecked} TG channel(s)` : ""}. `
           : "";
       const sourceBreakdown =
-        typeof data?.live_jobs_count === "number" && typeof data?.cached_db_count === "number"
+        typeof data.live_jobs_count === "number" && typeof data.cached_db_count === "number"
           ? ` (${data.live_jobs_count} live + ${data.cached_db_count} cached DB)`
           : "";
-      const prefilteredNote =
-        typeof data?.prefiltered_count === "number"
-          ? ` (${data.prefiltered_count} sent to Gemini)`
-          : "";
-      const tgNote =
-        data?.telegram_notified > 0 ? ` Sent ${data.telegram_notified} alert(s) to Telegram.` : "";
-      const runnerNote = data?.background_runner_triggered
-        ? " Full Playwright/Telegram cloud scan started (updates in ~60–90s)."
-        : data?.background_runner_error
-          ? ` Background runner trigger failed (${data.background_runner_error}).`
-          : data?.non_ats_skipped > 0 && !data?.background_runner_configured
+      const tgNote = totalTgNotified > 0 ? ` Sent ${totalTgNotified} alert(s) to Telegram.` : "";
+      const runnerTriggered = Boolean(data.background_runner_triggered);
+      const runnerError = data.background_runner_error ? String(data.background_runner_error) : "";
+      const runnerConfigured = Boolean(data.background_runner_configured);
+      const runnerNote = runnerTriggered
+        ? " Cloud Playwright/Telegram scan started (auto-updating below)."
+        : runnerError
+          ? ` Background runner trigger failed (${runnerError}).`
+          : nonAts > 0 && !runnerConfigured
             ? " Custom JS/protected sites need GITHUB_ACTIONS_TOKEN in Supabase Secrets to auto-trigger on Scan Now (otherwise 15-min GitHub schedule)."
             : "";
       const matchSummary =
-        (data?.matches_saved ?? 0) === 0 && (data?.matches_stored ?? 0) > 0
-          ? `0 scored ${minScoreFilter}+ (saved ${data.matches_stored} lower-scoring, best: ${data.best_score}/100 — lower Min score to view)`
-          : `added ${data?.matches_saved ?? 0} new matches`;
+        totalAboveMin === 0 && totalStored > 0
+          ? `0 scored ${minScoreFilter}+ (saved ${totalStored} lower-scoring, best: ${bestScore}/100 — lower Min score to view)`
+          : `added ${totalAboveMin} new matches`;
       const remainingNote =
-        data?.remaining_unscored > 0
-          ? ` (${data.remaining_unscored} more candidate(s) queued — click Scan Now again for next batch)`
-          : "";
+        remaining > 0 ? ` (${remaining} more candidate(s) remaining — click Scan Now again)` : "";
       setScanNotice(
-        `${sitesPart}Scanned ${data?.jobs_scanned ?? 0} jobs${sourceBreakdown}${prefilteredNote}, ${matchSummary}.${remainingNote}${tgNote}${runnerNote}`
+        `${sitesPart}Scanned ${Number(data.jobs_scanned ?? 0)} jobs${sourceBreakdown}, ${matchSummary}.${remainingNote}${tgNote}${runnerNote}`
       );
-      if (data?.background_runner_triggered) {
-        if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
-        refreshTimerRef.current = window.setTimeout(() => {
-          loadMatches().catch(() => undefined);
-        }, 75000);
+      if (runnerTriggered) {
+        lastRunBeforeCloudRef.current = lastRunAt;
+        setCloudScanStartedAt(Date.now());
       }
+      loadRunStatus().catch(() => undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Instant scan failed.");
     } finally {
@@ -137,6 +236,19 @@ export function MatchesScreen({ userId }: { userId: string }) {
   }
 
   const query = searchQuery.trim().toLowerCase();
+  const lastRunMs = lastRunAt ? Date.parse(lastRunAt) : Number.NaN;
+  const hasValidRun = !Number.isNaN(lastRunMs);
+  const elapsedSinceRunMs = hasValidRun ? Math.max(0, nowMs - lastRunMs) : 0;
+  const autoScanPct = hasValidRun ? Math.min(100, (elapsedSinceRunMs / AUTO_SCAN_INTERVAL_MS) * 100) : 0;
+  const remainingAutoSec = hasValidRun
+    ? Math.max(0, Math.ceil((AUTO_SCAN_INTERVAL_MS - elapsedSinceRunMs) / 1000))
+    : 0;
+  const autoMin = Math.floor(remainingAutoSec / 60);
+  const autoSec = remainingAutoSec % 60;
+
+  const cloudElapsedMs = cloudScanStartedAt ? Math.max(0, nowMs - cloudScanStartedAt) : 0;
+  const cloudPct = cloudScanStartedAt ? Math.min(95, (cloudElapsedMs / CLOUD_WAIT_MS) * 100) : 0;
+
   const visible = matches.filter((m) => {
     if (m.score < minScoreFilter) return false;
     if (levelFilter !== "all" && m.level !== levelFilter) return false;
@@ -209,6 +321,42 @@ export function MatchesScreen({ userId }: { userId: string }) {
           {scoreNotice && <span className="text-xs text-emerald-700">{scoreNotice}</span>}
         </div>
       </div>
+
+      <Card>
+        <CardContent className="space-y-3 pt-4 pb-4 text-xs">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-foreground">15-Min Auto-Update Schedule</span>
+              <span className="text-muted-foreground">
+                {!hasValidRun
+                  ? "Checking schedule (auto-refreshing list every 30s)"
+                  : remainingAutoSec === 0
+                    ? `Due / running shortly (Last: ${new Date(lastRunMs).toLocaleTimeString()})`
+                    : `Next run in ${autoMin}m ${String(autoSec).padStart(2, "0")}s · Last: ${new Date(lastRunMs).toLocaleTimeString()} · Auto-refresh: 30s`}
+              </span>
+            </div>
+            <ProgressBar percent={autoScanPct} tone="emerald" />
+          </div>
+
+          {(scanProgress || cloudScanStartedAt) && (
+            <div className="space-y-1.5 border-t pt-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">Scan Now Progress</span>
+                <span className="text-muted-foreground">
+                  {scanning && scanProgress
+                    ? `${scanProgress.label} (${Math.round(scanProgress.pct)}%)`
+                    : cloudScanStartedAt
+                      ? `Cloud Playwright/Telegram runner active — polling every 10s (${Math.round(cloudPct)}%)`
+                      : scanProgress?.label}
+                </span>
+              </div>
+              <ProgressBar
+                percent={scanning && scanProgress ? scanProgress.pct : cloudScanStartedAt ? cloudPct : scanProgress?.pct ?? 100}
+              />
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {scanNotice && <p className="text-sm text-emerald-700">{scanNotice}</p>}
       {error && <p className="text-sm text-destructive">{error}</p>}

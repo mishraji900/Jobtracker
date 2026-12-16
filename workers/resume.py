@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable
 from urllib import error as urllib_error
@@ -236,18 +237,20 @@ class DailyBudget:
     def __init__(self, limit: int, state_path: Path) -> None:
         self.limit = limit
         self.state_path = state_path
+        self._lock = threading.Lock()
 
     def consume(self) -> int:
         """Increment today's call count or raise BudgetExceededError if the cap is reached."""
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        state = self._read_state(today)
-        if state["calls"] >= self.limit:
-            raise BudgetExceededError(
-                f"Daily Gemini budget reached ({state['calls']}/{self.limit}) for {today}."
-            )
-        state["calls"] += 1
-        self._write_state(state)
-        return state["calls"]
+        with self._lock:
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            state = self._read_state(today)
+            if state["calls"] >= self.limit:
+                raise BudgetExceededError(
+                    f"Daily Gemini budget reached ({state['calls']}/{self.limit}) for {today}."
+                )
+            state["calls"] += 1
+            self._write_state(state)
+            return state["calls"]
 
     def _read_state(self, today: str) -> dict[str, Any]:
         if self.state_path.is_file():

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import threading
 from typing import Any, Callable, Mapping
 from urllib import request as urllib_request
 
@@ -31,9 +33,22 @@ class SupabaseRunStore:
         self.http_opener = http_opener
 
     def fetch_table(self, table: str, select: str) -> list[dict[str, Any]]:
-        req = self._request(f"{self.base_url}/rest/v1/{table}?select={select}", method="GET")
-        with self.http_opener(req) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        """Fetch all rows from table using 1,000-row PostgREST Range pagination."""
+        rows: list[dict[str, Any]] = []
+        page_size = 1000
+        offset = 0
+        while True:
+            req = self._request(f"{self.base_url}/rest/v1/{table}?select={select}", method="GET")
+            req.add_header("Range", f"{offset}-{offset + page_size - 1}")
+            with self.http_opener(req) as resp:
+                page = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(page, list):
+                break
+            rows.extend(page)
+            if len(page) < page_size:
+                break
+            offset += page_size
+        return rows
 
     def update_channel_cursor(self, channel_id: str, last_message_id: int) -> None:
         req = self._request(
@@ -160,116 +175,205 @@ def run_scan_cycle(
     for row in sorted(resumes_rows, key=lambda r: str(r.get("updated_at") or "")):
         latest_resume_by_user[str(row["user_id"])] = row
 
-    jobs_by_user: dict[str, list[Job]] = {}
+    # Step 1: Check complete DB public.jobs to know every job we already have.
+    try:
+        db_jobs_rows = store.fetch_table(
+            "jobs", "id,hash,source,company,title,location,url,description,posted_at"
+        )
+    except Exception:
+        db_jobs_rows = []
+
+    existing_hashes: set[str] = set()
+    existing_keys: set[tuple[str, str, str]] = set()
+    for row in db_jobs_rows:
+        if row.get("hash"):
+            existing_hashes.add(str(row["hash"]))
+        if row.get("title") and row.get("url"):
+            existing_keys.add(
+                (str(row.get("company") or ""), str(row.get("title") or ""), str(row.get("url") or ""))
+            )
+
+    # Step 2: Scan company websites + Telegram channels, filter out duplicates already in DB, add ONLY new ones.
+    fresh_by_user: dict[str, list[Job]] = {}
     sources_ok = 0
     sources_failed = 0
+    lock = threading.Lock()
 
-    # 1. Company career sites (dedupe identical careers_url fetches/errors within the same run).
-    company_cache: dict[str, list[Job]] = {}
-    failed_company_errors: dict[str, str] = {}
-    for comp in companies_rows:
-        user_id = str(comp["user_id"])
-        url = str(comp.get("careers_url") or "").strip()
-        name = str(comp.get("name") or url)
-        if not url:
-            continue
-        if url in company_cache:
-            jobs_by_user.setdefault(user_id, []).extend(company_cache[url])
-            continue
-        if url in failed_company_errors:
-            continue
+    def _run_companies() -> None:
+        nonlocal sources_ok, sources_failed
+        company_cache: dict[str, list[Job]] = {}
+        failed_company_errors: dict[str, str] = {}
+        for comp in companies_rows:
+            user_id = str(comp["user_id"])
+            url = str(comp.get("careers_url") or "").strip()
+            name = str(comp.get("name") or url)
+            if not url:
+                continue
+            if url in company_cache:
+                with lock:
+                    fresh_by_user.setdefault(user_id, []).extend(company_cache[url])
+                continue
+            if url in failed_company_errors:
+                continue
 
-        started_at = _utc_iso()
-        calls_before = _budget_calls_used(budget)
-        source_label = f"company:{name}"
-        try:
-            fetched = company_fetcher(
-                {
-                    "company": name,
-                    "careers_url": url,
-                    "ats_type": comp.get("ats_type") or "",
-                    "probe_html": True,
-                    "gemini_config": cfg,
-                    "budget": budget,
-                    "http_opener": http_opener,
-                }
-            )
-            company_cache[url] = fetched
-            jobs_by_user.setdefault(user_id, []).extend(fetched)
-            store.log_run(
-                started_at=started_at,
-                source=source_label,
-                status="ok",
-                jobs_found=len(fetched),
-                gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
-            )
-            sources_ok += 1
-        except Exception as exc:
-            failed_company_errors[url] = str(exc)
-            sources_failed += 1
-            store.log_run(
-                started_at=started_at,
-                source=source_label,
-                status="error",
-                jobs_found=0,
-                gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
-                error=str(exc),
-            )
+            started_at = _utc_iso()
+            calls_before = _budget_calls_used(budget)
+            source_label = f"company:{name}"
+            try:
+                fetched = company_fetcher(
+                    {
+                        "company": name,
+                        "careers_url": url,
+                        "ats_type": comp.get("ats_type") or "",
+                        "probe_html": True,
+                        "gemini_config": cfg,
+                        "budget": budget,
+                        "http_opener": http_opener,
+                    }
+                )
+                company_cache[url] = fetched
+                with lock:
+                    fresh_by_user.setdefault(user_id, []).extend(fetched)
+                    sources_ok += 1
+                store.log_run(
+                    started_at=started_at,
+                    source=source_label,
+                    status="ok",
+                    jobs_found=len(fetched),
+                    gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
+                )
+            except Exception as exc:
+                failed_company_errors[url] = str(exc)
+                with lock:
+                    sources_failed += 1
+                store.log_run(
+                    started_at=started_at,
+                    source=source_label,
+                    status="error",
+                    jobs_found=0,
+                    gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
+                    error=str(exc),
+                )
 
-    # 2. Telegram channels grouped per user (using per-user TG session or fallback TG_SESSION).
-    tg_rows_by_user: dict[str, list[dict[str, Any]]] = {}
-    for ch in channels_rows:
-        if str(ch.get("type") or "").lower() == "telegram" and ch.get("handle"):
-            tg_rows_by_user.setdefault(str(ch["user_id"]), []).append(ch)
+    def _run_telegram() -> None:
+        nonlocal sources_ok, sources_failed
+        tg_rows_by_user: dict[str, list[dict[str, Any]]] = {}
+        for ch in channels_rows:
+            if str(ch.get("type") or "").lower() == "telegram" and ch.get("handle"):
+                tg_rows_by_user.setdefault(str(ch["user_id"]), []).append(ch)
 
-    default_tg_session = os.environ.get("TG_SESSION", "").strip()
-    for user_id, ch_rows in tg_rows_by_user.items():
-        user_session = tg_session_by_user.get(user_id) or default_tg_session
-        handles = [str(r["handle"]) for r in ch_rows]
-        if not user_session and all(normalize_channel_handle(h).lstrip("-").isdigit() for h in handles):
-            continue
-        started_at = _utc_iso()
-        calls_before = _budget_calls_used(budget)
-        cursor_map: dict[str, int] = {}
-        for row in ch_rows:
-            norm = normalize_channel_handle(str(row["handle"]))
-            cursor_map[norm] = max(cursor_map.get(norm, 0), int(row.get("last_message_id") or 0))
-        initial_cursors = dict(cursor_map)
-
-        try:
-            fetched = telegram_fetcher(
-                {
-                    "channels": handles,
-                    "session": user_session,
-                    "last_message_ids": cursor_map,
-                    "gemini_config": cfg,
-                    "budget": budget,
-                    "http_opener": http_opener,
-                }
-            )
-            jobs_by_user.setdefault(user_id, []).extend(fetched)
+        default_tg_session = os.environ.get("TG_SESSION", "").strip()
+        for user_id, ch_rows in tg_rows_by_user.items():
+            user_session = tg_session_by_user.get(user_id) or default_tg_session
+            handles = [str(r["handle"]) for r in ch_rows]
+            if not user_session and all(normalize_channel_handle(h).lstrip("-").isdigit() for h in handles):
+                continue
+            started_at = _utc_iso()
+            calls_before = _budget_calls_used(budget)
+            cursor_map: dict[str, int] = {}
             for row in ch_rows:
                 norm = normalize_channel_handle(str(row["handle"]))
-                new_id = int(cursor_map.get(norm, 0))
-                if new_id > initial_cursors.get(norm, 0) and row.get("id") and hasattr(store, "update_channel_cursor"):
-                    store.update_channel_cursor(str(row["id"]), new_id)
-            store.log_run(
-                started_at=started_at,
-                source=f"telegram:{user_id}",
-                status="ok",
-                jobs_found=len(fetched),
-                gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
+                cursor_map[norm] = max(cursor_map.get(norm, 0), int(row.get("last_message_id") or 0))
+            initial_cursors = dict(cursor_map)
+
+            try:
+                fetched = telegram_fetcher(
+                    {
+                        "channels": handles,
+                        "session": user_session,
+                        "last_message_ids": cursor_map,
+                        "gemini_config": cfg,
+                        "budget": budget,
+                        "http_opener": http_opener,
+                    }
+                )
+                with lock:
+                    fresh_by_user.setdefault(user_id, []).extend(fetched)
+                    sources_ok += 1
+                for row in ch_rows:
+                    norm = normalize_channel_handle(str(row["handle"]))
+                    new_id = int(cursor_map.get(norm, 0))
+                    if new_id > initial_cursors.get(norm, 0) and row.get("id") and hasattr(store, "update_channel_cursor"):
+                        store.update_channel_cursor(str(row["id"]), new_id)
+                store.log_run(
+                    started_at=started_at,
+                    source=f"telegram:{user_id}",
+                    status="ok",
+                    jobs_found=len(fetched),
+                    gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
+                )
+            except Exception as exc:
+                with lock:
+                    sources_failed += 1
+                store.log_run(
+                    started_at=started_at,
+                    source=f"telegram:{user_id}",
+                    status="error",
+                    error=str(exc),
+                    gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
+                )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_comp = pool.submit(_run_companies)
+        f_tg = pool.submit(_run_telegram)
+        f_comp.result()
+        f_tg.result()
+
+    # Deduplicate freshly fetched jobs against existing DB rows, insert ONLY new ones into public.jobs.
+    new_jobs_unique: list[Job] = []
+    seen_fresh_hashes: set[str] = set()
+    for uid_jobs in fresh_by_user.values():
+        for job in uid_jobs:
+            jh = match.compute_job_hash(job)
+            key = (str(job.get("company") or ""), str(job.get("title") or ""), str(job.get("url") or ""))
+            if jh in existing_hashes or key in existing_keys or jh in seen_fresh_hashes:
+                continue
+            seen_fresh_hashes.add(jh)
+            new_jobs_unique.append(job)
+
+    new_hash_to_id: dict[str, str] = {}
+    if new_jobs_unique and isinstance(store, SupabaseRunStore):
+        try:
+            job_store = match.SupabaseMatchStore(
+                cfg.supabase_url,
+                cfg.supabase_service_key,
+                http_opener=http_opener,
             )
-            sources_ok += 1
-        except Exception as exc:
-            sources_failed += 1
-            store.log_run(
-                started_at=started_at,
-                source=f"telegram:{user_id}",
-                status="error",
-                error=str(exc),
-                gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
-            )
+            new_hash_to_id = job_store.upsert_jobs(new_jobs_unique)
+        except Exception:
+            pass
+
+    # Step 3: Build per-user complete DB pool (existing public.jobs + new jobs) for 80+ scoring.
+    jobs_by_user: dict[str, list[Job]] = {}
+    seen_user_hashes: dict[str, set[str]] = {}
+
+    def _add_user_job(uid: str, job_item: dict[str, Any]) -> None:
+        jh = str(job_item.get("hash") or "") or match.compute_job_hash(job_item)  # type: ignore[arg-type]
+        seen = seen_user_hashes.setdefault(uid, set())
+        if jh in seen:
+            return
+        seen.add(jh)
+        jobs_by_user.setdefault(uid, []).append(job_item)  # type: ignore[arg-type]
+
+    for comp in companies_rows:
+        uid = str(comp["user_id"])
+        cname = str(comp.get("name") or "").lower().strip()
+        for row in db_jobs_rows:
+            if str(row.get("company") or "").lower().strip() == cname and row.get("title") and row.get("url"):
+                _add_user_job(uid, dict(row))
+    tg_users = {str(ch["user_id"]) for ch in channels_rows if str(ch.get("type") or "").lower() == "telegram"}
+    for uid in tg_users:
+        for row in db_jobs_rows:
+            if str(row.get("source") or "") == "telegram" and row.get("title") and row.get("url"):
+                _add_user_job(uid, dict(row))
+    for uid, uid_jobs in fresh_by_user.items():
+        for job in uid_jobs:
+            item = dict(job)
+            jh = match.compute_job_hash(job)
+            if jh in new_hash_to_id:
+                item["id"] = new_hash_to_id[jh]
+                item["hash"] = jh
+            _add_user_job(uid, item)
 
     # 3. Match jobs for every user who has a resume (newest users first so active accounts aren't starved).
     total_matches = 0

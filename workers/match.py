@@ -553,11 +553,28 @@ def match_jobs_for_user(
         json.dumps(profile, sort_keys=True).encode("utf-8")
     ).hexdigest()
 
-    survivors = prefilter_jobs(jobs, profile, keep_ratio=keep_ratio)
+    # Deduplicate jobs by hash; reuse existing DB ids without re-upserting already stored rows.
+    unique_jobs: list[Job] = []
+    seen_all_hashes: set[str] = set()
+    hash_to_job_id: dict[str, str] = {}
+    jobs_to_insert: list[Job] = []
+    for job in jobs:
+        jh = str(job.get("hash") or "") or compute_job_hash(job)
+        if jh in seen_all_hashes:
+            continue
+        seen_all_hashes.add(jh)
+        unique_jobs.append(job)
+        existing_id = job.get("id")
+        if existing_id:
+            hash_to_job_id[jh] = str(existing_id)
+        else:
+            jobs_to_insert.append(job)
+
+    survivors = prefilter_jobs(unique_jobs, profile, keep_ratio=keep_ratio)
+    if jobs_to_insert:
+        hash_to_job_id.update(match_store.upsert_jobs(jobs_to_insert))
     if not survivors:
         return {"matches": [], "prefiltered": 0, "cached_hits": 0, "gemini_calls": 0}
-
-    hash_to_job_id = match_store.upsert_jobs([s.job for s in survivors])
     existing_job_ids = match_store.get_existing_matched_job_ids(
         user_id, list(hash_to_job_id.values())
     )

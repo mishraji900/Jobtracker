@@ -493,7 +493,7 @@ function extractHtmlAnchorJobs(companyName: string, html: string, baseUrl: strin
       description: title,
       posted_at: null,
     });
-    if (jobs.length >= 40) break;
+    if (jobs.length >= 250) break;
   }
   return jobs;
 }
@@ -551,13 +551,24 @@ async function fetchPublicTelegramChannels(handles: string[]): Promise<JobItem[]
 
   const results = await Promise.allSettled(
     publicUsers.map(async (username) => {
-      const res = await fetch(`https://t.me/s/${encodeURIComponent(username)}`, {
-        headers: { "User-Agent": "Mozilla/5.0" },
-        signal: AbortSignal.timeout(4000),
-      });
-      if (!res.ok) return [] as JobItem[];
-      const html = await readLimitedText(res, 160000);
-      return parseTelegramPublicHtml(html, username);
+      const collected: JobItem[] = [];
+      let beforeId: string | null = null;
+      for (let page = 0; page < 3; page++) {
+        const pageUrl = beforeId
+          ? `https://t.me/s/${encodeURIComponent(username)}?before=${encodeURIComponent(beforeId)}`
+          : `https://t.me/s/${encodeURIComponent(username)}`;
+        const res = await fetch(pageUrl, {
+          headers: { "User-Agent": "Mozilla/5.0" },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) break;
+        const html = await readLimitedText(res, 160000);
+        collected.push(...parseTelegramPublicHtml(html, username));
+        const firstIdMatch = html.match(/data-post="[^"/]+\/(\d+)"/);
+        if (!firstIdMatch || firstIdMatch[1] === beforeId) break;
+        beforeId = firstIdMatch[1];
+      }
+      return collected;
     })
   );
 
@@ -660,22 +671,31 @@ async function fetchAtsOrCustomJobs(
   }
 
   if (ats.type === "lever") {
-    // Cap Lever feed to 40 postings so huge boards don't download 3+ MB or exceed Edge limits.
-    const r = await fetch(`https://${ats.host}/v0/postings/${encodeURIComponent(ats.slug)}?mode=json&limit=40`, {
-      signal: AbortSignal.timeout(9000),
-    });
-    if (!r.ok) return { jobs: [], mode: "ats" };
-    const list = await r.json();
-    const jobs = (Array.isArray(list) ? list : []).map((j: Record<string, unknown>) => ({
-      source: "lever",
-      company: companyName,
-      title: String(j.text ?? ""),
-      location: String((j.categories as Record<string, unknown> | undefined)?.location ?? j.workplaceType ?? ""),
-      url: String(j.hostedUrl ?? j.applyUrl ?? ""),
-      description: String(j.descriptionPlain ?? "").slice(0, 1800),
-      rawHtml: j.descriptionPlain ? undefined : String(j.description ?? "").slice(0, 6000),
-      posted_at: typeof j.createdAt === "number" ? new Date(j.createdAt).toISOString() : null,
-    }));
+    // Paginate Lever in light chunks (limit=60) so all postings pull without large single-payload spikes.
+    const jobs: JobItem[] = [];
+    const pageLimit = 60;
+    for (let skip = 0; skip < 300; skip += pageLimit) {
+      const r = await fetch(
+        `https://${ats.host}/v0/postings/${encodeURIComponent(ats.slug)}?mode=json&skip=${skip}&limit=${pageLimit}`,
+        { signal: AbortSignal.timeout(8000) }
+      );
+      if (!r.ok) break;
+      const list = await r.json();
+      const items = Array.isArray(list) ? list : [];
+      for (const j of items as Array<Record<string, unknown>>) {
+        jobs.push({
+          source: "lever",
+          company: companyName,
+          title: String(j.text ?? ""),
+          location: String((j.categories as Record<string, unknown> | undefined)?.location ?? j.workplaceType ?? ""),
+          url: String(j.hostedUrl ?? j.applyUrl ?? ""),
+          description: String(j.descriptionPlain ?? "").slice(0, 1800),
+          rawHtml: j.descriptionPlain ? undefined : String(j.description ?? "").slice(0, 6000),
+          posted_at: typeof j.createdAt === "number" ? new Date(j.createdAt).toISOString() : null,
+        });
+      }
+      if (items.length < pageLimit) break;
+    }
     return { jobs, mode: "ats" };
   }
 
@@ -721,28 +741,34 @@ async function fetchAtsOrCustomJobs(
   }
 
   if (ats.type === "smartrecruiters") {
-    const r = await fetch(
-      `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(ats.slug)}/postings?limit=50`,
-      { signal: AbortSignal.timeout(4500) }
-    );
-    if (!r.ok) return { jobs: [], mode: "ats" };
-    const data = await r.json();
-    const jobs = (data.content ?? []).map((j: Record<string, unknown>) => {
-      const loc = (j.location as Record<string, unknown> | undefined) ?? {};
-      const id = String(j.id ?? "");
-      return {
-        source: "smartrecruiters",
-        company: companyName,
-        title: String(j.name ?? ""),
-        location: String(loc.fullLocation ?? loc.city ?? (loc.remote ? "Remote" : "")),
-        url: `https://jobs.smartrecruiters.com/${encodeURIComponent(ats.slug)}/${encodeURIComponent(id)}`,
-        description: "",
-        detailUrl: id
-          ? `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(ats.slug)}/postings/${encodeURIComponent(id)}`
-          : undefined,
-        posted_at: sanitizePostedAt(j.releasedDate),
-      };
-    });
+    const jobs: JobItem[] = [];
+    const pageLimit = 100;
+    for (let offset = 0; offset < 500; offset += pageLimit) {
+      const r = await fetch(
+        `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(ats.slug)}/postings?limit=${pageLimit}&offset=${offset}`,
+        { signal: AbortSignal.timeout(4500) }
+      );
+      if (!r.ok) break;
+      const data = await r.json();
+      const items = (data.content ?? []) as Array<Record<string, unknown>>;
+      for (const j of items) {
+        const loc = (j.location as Record<string, unknown> | undefined) ?? {};
+        const id = String(j.id ?? "");
+        jobs.push({
+          source: "smartrecruiters",
+          company: companyName,
+          title: String(j.name ?? ""),
+          location: String(loc.fullLocation ?? loc.city ?? (loc.remote ? "Remote" : "")),
+          url: `https://jobs.smartrecruiters.com/${encodeURIComponent(ats.slug)}/${encodeURIComponent(id)}`,
+          description: "",
+          detailUrl: id
+            ? `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(ats.slug)}/postings/${encodeURIComponent(id)}`
+            : undefined,
+          posted_at: sanitizePostedAt(j.releasedDate),
+        });
+      }
+      if (items.length < pageLimit) break;
+    }
     return { jobs, mode: "ats" };
   }
 
@@ -840,8 +866,8 @@ function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array
   scored.sort((a, b) => b.score - a.score);
   const positive = scored.filter((s) => s.score > 0 && s.matched);
   if (positive.length === 0) return [];
-  // Keep up to 45 balanced candidates across companies and Telegram channels.
-  const keepCount = Math.min(45, Math.max(10, Math.ceil(scored.length * 0.3)));
+  // Keep up to 120 balanced candidates across companies and Telegram channels.
+  const keepCount = Math.min(120, Math.max(20, Math.ceil(scored.length * 0.5)));
   const out = roundRobinPick(positive, keepCount);
   out.sort((a, b) => b.score - a.score);
   return out;
@@ -883,13 +909,39 @@ Deno.serve(async (req) => {
       return jsonResponse(tgOut);
     }
 
+    if (action === "status") {
+      const runRes = await sbRest(
+        supabaseUrl,
+        serviceKey,
+        "runs?select=started_at,source,status&order=started_at.desc&limit=1"
+      );
+      const runRows = runRes.ok
+        ? ((await runRes.json()) as Array<{ started_at: string; source: string; status: string }>)
+        : [];
+      const latest = runRows[0] ?? null;
+      return jsonResponse({
+        last_run_at: latest?.started_at ?? null,
+        last_run_source: latest?.source ?? null,
+        last_run_status: latest?.status ?? null,
+      });
+    }
+
     if (action !== "scan_now") {
       return jsonResponse({ error: `Unsupported action: ${action}` }, 400);
     }
 
+    const skipDispatch = Boolean(body.skip_dispatch);
+    const skipLiveFetch = Boolean(body.skip_live_fetch);
+
     const [{ profile }, tgLink] = await Promise.all([
       parseResumeForUser(supabaseUrl, serviceKey, userId),
-      syncTelegramBotForUser(supabaseUrl, serviceKey, userId, true),
+      skipLiveFetch
+        ? Promise.resolve({ configured: true, linked: true, chat_id: null } as {
+            configured: boolean;
+            linked: boolean;
+            chat_id: string | null;
+          })
+        : syncTelegramBotForUser(supabaseUrl, serviceKey, userId, true),
     ]);
 
     const [compRes, setRes, chRes] = await Promise.all([
@@ -903,28 +955,76 @@ Deno.serve(async (req) => {
     const minScore = Number(settingsRows?.[0]?.min_score ?? 80);
     const telegramDigestEnabled = (settingsRows?.[0]?.channels_enabled ?? []).includes("telegram");
 
-    const fetchedJobs: JobItem[] = [];
-    let nonAtsSkipped = 0;
-
-    // Fetch companies (ATS, embedded ATS, JSON-LD, or static HTML links) plus public t.me/s/ channels concurrently.
-    const tgPublicPromise = fetchPublicTelegramChannels(channels.map((c) => c.handle));
-    for (let i = 0; i < companies.length; i += 5) {
-      const batch = companies.slice(i, i + 5);
-      const results = await Promise.allSettled(batch.map((c) => fetchAtsOrCustomJobs(c.name, c.careers_url)));
-      for (const r of results) {
-        if (r.status !== "fulfilled" || r.value.mode === "needs_browser") {
-          nonAtsSkipped++;
-        } else {
-          fetchedJobs.push(...r.value.jobs);
-        }
+    // STEP 1: Check complete public.jobs (last 7 days) first to know every job already stored.
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const allDbJobs: JobItem[] = [];
+    {
+      const basePath = `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&select=id,hash,source,company,title,location,url,description,posted_at&order=fetched_at.desc`;
+      const pageSize = 1000;
+      let offset = 0;
+      while (true) {
+        const res = await sbRest(supabaseUrl, serviceKey, basePath, {
+          headers: { Range: `${offset}-${offset + pageSize - 1}` },
+        });
+        if (!res.ok) break;
+        const raw = await res.json();
+        const page = Array.isArray(raw) ? (raw as JobItem[]) : [];
+        allDbJobs.push(...page);
+        if (page.length < pageSize) break;
+        offset += pageSize;
       }
     }
-    fetchedJobs.push(...(await tgPublicPromise));
-    const liveJobsCount = fetchedJobs.length;
 
-    // Trigger background Playwright + Telethon workflow immediately if any JS/protected site or channel needs it.
+    const dbHashToId = new Map<string, string>();
+    const dbKeySet = new Set<string>();
+    const userCompanyNames = new Set(companies.map((c) => c.name.toLowerCase().trim()).filter(Boolean));
+    const hasTgChannels = channels.length > 0;
+    const candidatePool: JobItem[] = [];
+    for (const dbJob of allDbJobs) {
+      if (dbJob.hash && dbJob.id) dbHashToId.set(dbJob.hash, dbJob.id);
+      if (dbJob.title && dbJob.url) {
+        dbKeySet.add(`${dbJob.company}|${dbJob.title}|${dbJob.url}`);
+      }
+      if (
+        userCompanyNames.has(dbJob.company.toLowerCase().trim()) ||
+        (hasTgChannels && dbJob.source === "telegram")
+      ) {
+        candidatePool.push(dbJob);
+      }
+    }
+    const cachedDbCount = candidatePool.length;
+
+    // STEP 2: Scan company websites + Telegram channels simultaneously, find ONLY what's new, and add to public.jobs.
+    const liveScraped: JobItem[] = [];
+    let nonAtsSkipped = 0;
+
+    if (!skipLiveFetch) {
+      const fetchCompaniesLive = async () => {
+        for (let i = 0; i < companies.length; i += 5) {
+          const batch = companies.slice(i, i + 5);
+          const results = await Promise.allSettled(batch.map((c) => fetchAtsOrCustomJobs(c.name, c.careers_url)));
+          for (const r of results) {
+            if (r.status !== "fulfilled" || r.value.mode === "needs_browser") {
+              nonAtsSkipped++;
+            } else {
+              liveScraped.push(...r.value.jobs);
+            }
+          }
+        }
+      };
+
+      const fetchTelegramLive = async () => {
+        if (!hasTgChannels) return [] as JobItem[];
+        return await fetchPublicTelegramChannels(channels.map((c) => c.handle));
+      };
+
+      const [, tgLiveJobs] = await Promise.all([fetchCompaniesLive(), fetchTelegramLive()]);
+      liveScraped.push(...tgLiveJobs);
+    }
+    const liveJobsCount = liveScraped.length;
+
     const bgRunnerPromise =
-      nonAtsSkipped > 0 || channels.length > 0
+      !skipDispatch && (nonAtsSkipped > 0 || hasTgChannels)
         ? triggerGitHubScanWorkflow()
         : Promise.resolve({ configured: false, triggered: false } as {
             configured: boolean;
@@ -932,39 +1032,59 @@ Deno.serve(async (req) => {
             error?: string;
           });
 
-    // Query recent (last 7 days) shared jobs scoped to all user's companies and telegram channels.
-    let cachedDbCount = 0;
-    const orFilters: string[] = [];
-    for (const c of companies) {
-      const safe = c.name.trim().replace(/[%*()"',]/g, "");
-      if (safe) orFilters.push(`company.ilike."${safe}"`);
+    // Keep only truly NEW jobs not already present in public.jobs from Step 1, then insert them into DB.
+    const newJobs: JobItem[] = [];
+    const seenLiveKeys = new Set<string>();
+    const seenLiveHashes = new Set<string>();
+    for (const job of liveScraped) {
+      if (!job.title || !job.url) continue;
+      const key = `${job.company}|${job.title}|${job.url}`;
+      if (dbKeySet.has(key) || seenLiveKeys.has(key)) continue;
+      seenLiveKeys.add(key);
+      const h = await digestHex("SHA-1", `${job.company}${job.title}${job.url}`);
+      if (dbHashToId.has(h) || seenLiveHashes.has(h)) continue;
+      seenLiveHashes.add(h);
+      newJobs.push({ ...job, hash: h });
     }
-    if (channels.length > 0) {
-      orFilters.push("source.eq.telegram");
-    }
-    if (orFilters.length > 0) {
-      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-      const basePath = `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&or=${encodeURIComponent(`(${orFilters.join(",")})`)}&select=id,hash,source,company,title,location,url,description,posted_at&order=fetched_at.desc`;
-      const pageSize = 1000;
-      let offset = 0;
-      while (true) {
-        const sharedRes = await sbRest(supabaseUrl, serviceKey, basePath, {
-          headers: { Range: `${offset}-${offset + pageSize - 1}` },
+
+    if (newJobs.length > 0) {
+      const insertChunkSize = 100;
+      for (let i = 0; i < newJobs.length; i += insertChunkSize) {
+        const chunk = newJobs.slice(i, i + insertChunkSize);
+        const rows = chunk.map((j) => ({
+          hash: j.hash,
+          source: j.source,
+          company: j.company,
+          title: j.title,
+          location: j.location || "",
+          url: j.url,
+          description: j.description ? normalizeText(j.description).slice(0, 1800) : stripHtml(j.rawHtml || ""),
+          posted_at: sanitizePostedAt(j.posted_at),
+        }));
+        const insRes = await sbRest(supabaseUrl, serviceKey, "jobs?on_conflict=hash", {
+          method: "POST",
+          headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
+          body: JSON.stringify(rows),
         });
-        if (!sharedRes.ok) break;
-        const sharedRaw = await sharedRes.json();
-        const sharedPage = Array.isArray(sharedRaw) ? (sharedRaw as JobItem[]) : [];
-        cachedDbCount += sharedPage.length;
-        fetchedJobs.push(...sharedPage);
-        if (sharedPage.length < pageSize) break;
-        offset += pageSize;
+        if (!insRes.ok) {
+          throw new Error(`Supabase new jobs insert failed: ${await insRes.text()}`);
+        }
+        const saved = (await insRes.json()) as Array<{ id: string; hash: string }>;
+        for (const r of saved) {
+          dbHashToId.set(r.hash, r.id);
+        }
+      }
+      for (const nj of newJobs) {
+        const savedId = nj.hash ? dbHashToId.get(nj.hash) : undefined;
+        if (savedId) nj.id = savedId;
+        candidatePool.push(nj);
       }
     }
 
-    // Deduplicate synchronously by (company|title|url) so live ATS and shared DB jobs match.
+    // STEP 3: Check the complete deduplicated DB pool against the user's resume to find 80+ matches.
     const deduped: JobItem[] = [];
     const seenKey = new Set<string>();
-    for (const job of fetchedJobs) {
+    for (const job of candidatePool) {
       if (!job.title || !job.url) continue;
       const key = `${job.company}|${job.title}|${job.url}`;
       if (seenKey.has(key)) continue;
@@ -1074,38 +1194,10 @@ Deno.serve(async (req) => {
       })
     );
 
-    const hashToId = new Map<string, string>();
-    const newJobSurvivors: typeof survivors = [];
+    const hashToId = new Map<string, string>(dbHashToId);
     for (const s of survivors) {
-      if (s.job.id) {
+      if (s.job.id && !hashToId.has(s.hash)) {
         hashToId.set(s.hash, s.job.id);
-      } else {
-        newJobSurvivors.push(s);
-      }
-    }
-
-    if (newJobSurvivors.length > 0) {
-      const jobRows = newJobSurvivors.map((s) => ({
-        hash: s.hash,
-        source: s.job.source,
-        company: s.job.company,
-        title: s.job.title,
-        location: s.job.location || "",
-        url: s.job.url,
-        description: s.job.description || "",
-        posted_at: sanitizePostedAt(s.job.posted_at),
-      }));
-      const upsertJobsRes = await sbRest(supabaseUrl, serviceKey, "jobs?on_conflict=hash", {
-        method: "POST",
-        headers: { Prefer: "resolution=merge-duplicates,return=representation" },
-        body: JSON.stringify(jobRows),
-      });
-      if (!upsertJobsRes.ok) {
-        throw new Error(`Supabase jobs upsert failed: ${await upsertJobsRes.text()}`);
-      }
-      const savedJobs = (await upsertJobsRes.json()) as Array<{ id: string; hash: string }>;
-      for (const r of savedJobs) {
-        hashToId.set(r.hash, r.id);
       }
     }
 
