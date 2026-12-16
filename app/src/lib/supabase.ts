@@ -30,15 +30,19 @@ export const supabase = createClient(
   rawAnonKey || "placeholder-anon-key"
 );
 
-/** Extract the server JSON `error` field from a Supabase Edge Function error response. */
+/** Extract the server JSON error or status message from a Supabase Edge Function error response. */
 export async function extractEdgeFunctionError(fnErr: unknown, fallback: string): Promise<string> {
   if (!fnErr || typeof fnErr !== "object") return fallback;
   let detail = "message" in fnErr ? String((fnErr as { message?: unknown }).message ?? "") : "";
   try {
     const ctx = (fnErr as { context?: Response }).context;
     if (ctx) {
+      if (ctx.status === 546) {
+        return "Supabase Edge Function hit Free Tier CPU/memory limit (546). Ensure the latest lightweight scan-user function is deployed.";
+      }
       const errJson = await ctx.json();
-      if (errJson?.error) detail = String(errJson.error);
+      const msg = errJson?.error ?? errJson?.message ?? errJson?.msg;
+      if (msg) detail = String(msg);
     }
   } catch {
     // Ignore non-JSON error body

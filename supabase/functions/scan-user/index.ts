@@ -113,6 +113,11 @@ const SENIORITY_RANK: Record<string, number> = {
   executive: 7,
 };
 
+const SENIORITY_REGEXES: Array<[RegExp, number]> = Object.entries(SENIORITY_RANK).map(([label, rank]) => [
+  new RegExp(`\\b${label}\\b`, "i"),
+  rank,
+]);
+
 interface JobItem {
   id?: string;
   hash?: string;
@@ -122,6 +127,8 @@ interface JobItem {
   location: string;
   url: string;
   description: string;
+  rawHtml?: string;
+  detailUrl?: string;
   posted_at: string | null;
 }
 
@@ -325,7 +332,11 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
   if (!ats) return null;
 
   if (ats.type === "greenhouse") {
-    const r = await fetch(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(ats.slug)}/jobs?content=true`);
+    // Fetch lightweight list (no ?content=true) to stay well within Edge Function CPU/memory limits.
+    const r = await fetch(
+      `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(ats.slug)}/jobs`,
+      { signal: AbortSignal.timeout(4500) }
+    );
     if (!r.ok) return [];
     const data = await r.json();
     return (data.jobs ?? []).map((j: Record<string, unknown>) => ({
@@ -334,13 +345,18 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
       title: String(j.title ?? ""),
       location: String((j.location as Record<string, unknown> | undefined)?.name ?? ""),
       url: String(j.absolute_url ?? ""),
-      description: stripHtml(String(j.content ?? "")),
+      description: "",
+      detailUrl: j.id
+        ? `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(ats.slug)}/jobs/${encodeURIComponent(String(j.id))}`
+        : undefined,
       posted_at: sanitizePostedAt(j.first_published ?? j.updated_at),
     }));
   }
 
   if (ats.type === "lever") {
-    const r = await fetch(`https://${ats.host}/v0/postings/${encodeURIComponent(ats.slug)}?mode=json`);
+    const r = await fetch(`https://${ats.host}/v0/postings/${encodeURIComponent(ats.slug)}?mode=json`, {
+      signal: AbortSignal.timeout(4500),
+    });
     if (!r.ok) return [];
     const list = await r.json();
     return (Array.isArray(list) ? list : []).map((j: Record<string, unknown>) => ({
@@ -349,13 +365,16 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
       title: String(j.text ?? ""),
       location: String((j.categories as Record<string, unknown> | undefined)?.location ?? j.workplaceType ?? ""),
       url: String(j.hostedUrl ?? j.applyUrl ?? ""),
-      description: normalizeText(String(j.descriptionPlain ?? "").slice(0, 2000) || stripHtml(String(j.description ?? ""))).slice(0, 1800),
+      description: String(j.descriptionPlain ?? "").slice(0, 1800),
+      rawHtml: j.descriptionPlain ? undefined : String(j.description ?? "").slice(0, 6000),
       posted_at: typeof j.createdAt === "number" ? new Date(j.createdAt).toISOString() : null,
     }));
   }
 
   if (ats.type === "ashby") {
-    const r = await fetch(`https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(ats.slug)}`);
+    const r = await fetch(`https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(ats.slug)}`, {
+      signal: AbortSignal.timeout(4500),
+    });
     if (!r.ok) return [];
     const data = await r.json();
     return (data.jobs ?? [])
@@ -366,13 +385,17 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
         title: String(j.title ?? ""),
         location: String(j.location ?? j.locationName ?? (j.isRemote ? "Remote" : "")),
         url: String(j.jobUrl ?? j.applyUrl ?? ""),
-        description: normalizeText(String(j.descriptionPlain ?? "").slice(0, 2000) || stripHtml(String(j.descriptionHtml ?? ""))).slice(0, 1800),
+        description: String(j.descriptionPlain ?? "").slice(0, 1800),
+        rawHtml: j.descriptionPlain ? undefined : String(j.descriptionHtml ?? "").slice(0, 6000),
         posted_at: sanitizePostedAt(j.publishedAt),
       }));
   }
 
   if (ats.type === "workable") {
-    const r = await fetch(`https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(ats.slug)}?details=true`);
+    const r = await fetch(
+      `https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(ats.slug)}?details=true`,
+      { signal: AbortSignal.timeout(4500) }
+    );
     if (!r.ok) return [];
     const data = await r.json();
     return (data.jobs ?? []).map((j: Record<string, unknown>) => ({
@@ -381,7 +404,8 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
       title: String(j.title ?? ""),
       location: [j.city, j.state, j.country].filter(Boolean).join(", ") || (j.telecommuting ? "Remote" : ""),
       url: String(j.url ?? j.shortlink ?? ""),
-      description: stripHtml(String(j.description ?? "")),
+      description: "",
+      rawHtml: String(j.description ?? "").slice(0, 6000),
       posted_at: sanitizePostedAt(j.published_on),
     }));
   }
@@ -396,35 +420,44 @@ function tokenize(text: string): Set<string> {
 
 function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array<{ job: JobItem; hash: string; score: number; level: string }> {
   const skills = ((profile.skills as string[]) ?? []).map((s) => s.toLowerCase().trim()).filter(Boolean);
-  const sameTitles = ((profile.titles as string[]) ?? []).map((t) => t.toLowerCase());
-  const aboveTitles = ((profile.target_titles_one_level_above as string[]) ?? []).map((t) => t.toLowerCase());
+  const sameTokenSets = ((profile.titles as string[]) ?? []).map((t) => tokenize(t)).filter((s) => s.size > 0);
+  const aboveTokenSets = ((profile.target_titles_one_level_above as string[]) ?? [])
+    .map((t) => tokenize(t))
+    .filter((s) => s.size > 0);
   const userRank = SENIORITY_RANK[String(profile.seniority ?? "").toLowerCase()] ?? 2;
 
-  const scored = jobs.map((job) => {
+  const sim = (titleTokens: Set<string>, targets: Set<string>[]) => {
+    let best = 0;
+    for (const tToks of targets) {
+      let inter = 0;
+      for (const tok of tToks) {
+        if (titleTokens.has(tok)) inter++;
+      }
+      const jacc = inter / Math.max(1, titleTokens.size + tToks.size - inter);
+      if (jacc > best) best = jacc;
+    }
+    return best;
+  };
+
+  const scored: Array<{ job: JobItem; hash: string; score: number; level: string; matched: boolean }> = [];
+  for (const job of jobs) {
     const title = job.title.toLowerCase();
-    const hay = `${title}\n${job.description.slice(0, 1500)}`.toLowerCase();
-    const skillHits = skills.filter((sk) => hay.includes(sk)).length;
+    const snippet = (job.description || job.rawHtml || "").slice(0, 1000).toLowerCase();
+    const hay = `${title}\n${snippet}`;
+    let skillHits = 0;
+    for (const sk of skills) {
+      if (hay.includes(sk)) skillHits++;
+    }
     const skillScore = skills.length ? skillHits / skills.length : 0;
 
     const titleTokens = tokenize(title);
-    const sim = (targets: string[]) =>
-      targets.reduce((best, t) => {
-        const tToks = tokenize(t);
-        let inter = 0;
-        tToks.forEach((tok) => {
-          if (titleTokens.has(tok)) inter++;
-        });
-        const jacc = inter / Math.max(1, titleTokens.size + tToks.size - inter);
-        return Math.max(best, jacc);
-      }, 0);
-
-    const sameSim = sim(sameTitles);
-    const aboveSim = sim(aboveTitles);
+    const sameSim = sim(titleTokens, sameTokenSets);
+    const aboveSim = sim(titleTokens, aboveTokenSets);
     const titleSim = Math.max(sameSim, aboveSim);
     let level = aboveSim > sameSim && aboveSim >= 0.35 ? "above" : "same";
     let penalty = 0;
-    for (const [label, rank] of Object.entries(SENIORITY_RANK)) {
-      if (new RegExp(`\\b${label}\\b`, "i").test(title)) {
+    for (const [re, rank] of SENIORITY_REGEXES) {
+      if (re.test(title)) {
         if (rank - userRank === 1) level = "above";
         else if (Math.abs(rank - userRank) >= 2) penalty = 0.2;
         break;
@@ -433,11 +466,17 @@ function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array
 
     const remoteBonus = job.location.toLowerCase().includes("remote") ? 0.05 : 0;
     const localScore = 0.55 * skillScore + 0.4 * titleSim + remoteBonus - penalty;
-    return { job, hash: job.hash ?? "", score: localScore, level };
-  });
+    scored.push({
+      job,
+      hash: job.hash ?? "",
+      score: localScore,
+      level,
+      matched: titleSim > 0 || skillHits > 0,
+    });
+  }
 
   scored.sort((a, b) => b.score - a.score);
-  const positive = scored.filter((s) => s.score > 0);
+  const positive = scored.filter((s) => s.score > 0 && s.matched);
   if (positive.length === 0) return [];
   // Keep up to top 30% capped at 20 per instant click so Edge Function finishes quickly.
   const keepCount = Math.min(20, Math.max(1, Math.ceil(scored.length * 0.3)));
@@ -494,16 +533,15 @@ Deno.serve(async (req) => {
     const fetchedJobs: JobItem[] = [];
     let nonAtsSkipped = 0;
 
-    for (const c of companies) {
-      try {
-        const atsJobs = await fetchAtsJobs(c.name, c.careers_url);
-        if (atsJobs === null) {
+    for (let i = 0; i < companies.length; i += 5) {
+      const batch = companies.slice(i, i + 5);
+      const results = await Promise.allSettled(batch.map((c) => fetchAtsJobs(c.name, c.careers_url)));
+      for (const r of results) {
+        if (r.status !== "fulfilled" || r.value === null) {
           nonAtsSkipped++;
         } else {
-          fetchedJobs.push(...atsJobs);
+          fetchedJobs.push(...r.value);
         }
-      } catch {
-        nonAtsSkipped++;
       }
     }
 
@@ -558,6 +596,27 @@ Deno.serve(async (req) => {
       seenHashes.add(s.hash);
       survivors.push(s);
     }
+
+    // Hydrate full descriptions ONLY for the <= 20 prefiltered finalists to keep CPU/RAM minimal.
+    await Promise.allSettled(
+      survivors.map(async (s) => {
+        if (!s.job.description && s.job.detailUrl) {
+          try {
+            const dr = await fetch(s.job.detailUrl, { signal: AbortSignal.timeout(3500) });
+            if (dr.ok) {
+              const d = await dr.json();
+              s.job.description = stripHtml(String(d.content ?? ""));
+            }
+          } catch {
+            // Keep title/location fallback if detail fetch times out.
+          }
+        } else if (!s.job.description && s.job.rawHtml) {
+          s.job.description = stripHtml(s.job.rawHtml);
+        } else if (s.job.description) {
+          s.job.description = normalizeText(s.job.description).slice(0, 1800);
+        }
+      })
+    );
 
     const jobRows = survivors.map((s) => ({
       hash: s.hash,
