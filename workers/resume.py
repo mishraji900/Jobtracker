@@ -128,7 +128,7 @@ class ResumeConfig:
     """Configuration for resume parsing and Supabase persistence."""
 
     gemini_api_key: str
-    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_model: str = "gemini-3.1-flash-lite"
     gemini_daily_budget: int = 20
     budget_file: Path = Path(".gemini_budget.json")
     supabase_url: str = ""
@@ -142,7 +142,7 @@ class ResumeConfig:
         load_dotenv(dotenv_path)
         return cls(
             gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
-            gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
+            gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip(),
             gemini_daily_budget=int(os.environ.get("GEMINI_DAILY_BUDGET", "20")),
             budget_file=Path(os.environ.get("GEMINI_BUDGET_FILE", ".gemini_budget.json")),
             supabase_url=os.environ.get("SUPABASE_URL", "").strip().rstrip("/"),

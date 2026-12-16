@@ -180,7 +180,7 @@ def call_gemini_json(
         raise ValueError("GEMINI_API_KEY is required.")
 
     tracker = budget or DailyBudget(config.gemini_daily_budget, config.budget_file)
-    fallback_model = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash").strip()
+    fallback_model = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
     models_to_try = [config.gemini_model]
     if fallback_model and fallback_model != config.gemini_model:
         models_to_try.append(fallback_model)
@@ -223,7 +223,7 @@ def call_gemini_json(
                 code = exc.code
                 err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
                 exc.close()
-                if code == 503 and attempt >= config.max_retries and model_idx < len(models_to_try) - 1:
+                if code in (429, 503) and attempt >= config.max_retries and model_idx < len(models_to_try) - 1:
                     break
                 if code not in (429, 503) or attempt >= config.max_retries:
                     if err_body:

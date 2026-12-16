@@ -95,8 +95,12 @@ export function MatchesScreen({ userId }: { userId: string }) {
         (data?.matches_saved ?? 0) === 0 && (data?.matches_stored ?? 0) > 0
           ? `0 scored ${minScoreFilter}+ (saved ${data.matches_stored} lower-scoring, best: ${data.best_score}/100 — lower Min score to view)`
           : `added ${data?.matches_saved ?? 0} new matches`;
+      const remainingNote =
+        data?.remaining_unscored > 0
+          ? ` (${data.remaining_unscored} more candidate(s) queued — click Scan Now again for next batch)`
+          : "";
       setScanNotice(
-        `${sitesPart}Scanned ${data?.jobs_scanned ?? 0} jobs${sourceBreakdown}${prefilteredNote}, ${matchSummary}.${tgNote}${runnerNote}`
+        `${sitesPart}Scanned ${data?.jobs_scanned ?? 0} jobs${sourceBreakdown}${prefilteredNote}, ${matchSummary}.${remainingNote}${tgNote}${runnerNote}`
       );
       if (data?.background_runner_triggered) {
         if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);

@@ -164,8 +164,9 @@ def run_scan_cycle(
     sources_ok = 0
     sources_failed = 0
 
-    # 1. Company career sites (dedupe identical careers_url fetches within the same run).
+    # 1. Company career sites (dedupe identical careers_url fetches/errors within the same run).
     company_cache: dict[str, list[Job]] = {}
+    failed_company_errors: dict[str, str] = {}
     for comp in companies_rows:
         user_id = str(comp["user_id"])
         url = str(comp.get("careers_url") or "").strip()
@@ -174,6 +175,8 @@ def run_scan_cycle(
             continue
         if url in company_cache:
             jobs_by_user.setdefault(user_id, []).extend(company_cache[url])
+            continue
+        if url in failed_company_errors:
             continue
 
         started_at = _utc_iso()
@@ -202,6 +205,7 @@ def run_scan_cycle(
             )
             sources_ok += 1
         except Exception as exc:
+            failed_company_errors[url] = str(exc)
             sources_failed += 1
             store.log_run(
                 started_at=started_at,
@@ -267,9 +271,14 @@ def run_scan_cycle(
                 gemini_calls=max(0, _budget_calls_used(budget) - calls_before),
             )
 
-    # 3. Match jobs for every user who has a resume.
+    # 3. Match jobs for every user who has a resume (newest users first so active accounts aren't starved).
     total_matches = 0
-    for user_id, resume_row in latest_resume_by_user.items():
+    ordered_resumes = sorted(
+        latest_resume_by_user.items(),
+        key=lambda kv: str(kv[1].get("updated_at") or ""),
+        reverse=True,
+    )
+    for user_id, resume_row in ordered_resumes:
         profile = resume_row.get("profile_json")
         if not isinstance(profile, dict) and resume_row.get("raw_text"):
             try:

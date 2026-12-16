@@ -754,6 +754,32 @@ function tokenize(text: string): Set<string> {
   return new Set(matches);
 }
 
+function roundRobinPick<T extends { job: JobItem }>(items: T[], limit: number): T[] {
+  const buckets = new Map<string, T[]>();
+  for (const item of items) {
+    const key = item.job.source === "telegram" ? "__telegram__" : item.job.company.toLowerCase().trim();
+    const list = buckets.get(key) ?? [];
+    list.push(item);
+    buckets.set(key, list);
+  }
+  const queues = Array.from(buckets.values());
+  const out: T[] = [];
+  let round = 0;
+  while (out.length < limit) {
+    let added = false;
+    for (const q of queues) {
+      if (round < q.length) {
+        out.push(q[round]);
+        added = true;
+        if (out.length >= limit) break;
+      }
+    }
+    if (!added) break;
+    round++;
+  }
+  return out;
+}
+
 function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array<{ job: JobItem; hash: string; score: number; level: string }> {
   const skills = ((profile.skills as string[]) ?? []).map((s) => s.toLowerCase().trim()).filter(Boolean);
   const sameTokenSets = ((profile.titles as string[]) ?? []).map((t) => tokenize(t)).filter((s) => s.size > 0);
@@ -814,17 +840,9 @@ function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array
   scored.sort((a, b) => b.score - a.score);
   const positive = scored.filter((s) => s.score > 0 && s.matched);
   if (positive.length === 0) return [];
-  // Keep up to 20 total, reserving up to 6 slots for Telegram jobs so channels aren't starved.
-  const keepCount = Math.min(20, Math.max(1, Math.ceil(scored.length * 0.3)));
-  const tgTop = positive.filter((s) => s.job.source === "telegram").slice(0, 6);
-  const picked = new Set(tgTop);
-  const out = [...tgTop];
-  for (const s of positive) {
-    if (out.length >= keepCount) break;
-    if (picked.has(s)) continue;
-    picked.add(s);
-    out.push(s);
-  }
+  // Keep up to 45 balanced candidates across companies and Telegram channels.
+  const keepCount = Math.min(45, Math.max(10, Math.ceil(scored.length * 0.3)));
+  const out = roundRobinPick(positive, keepCount);
   out.sort((a, b) => b.score - a.score);
   return out;
 }
@@ -926,16 +944,20 @@ Deno.serve(async (req) => {
     }
     if (orFilters.length > 0) {
       const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-      const sharedRes = await sbRest(
-        supabaseUrl,
-        serviceKey,
-        `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&or=${encodeURIComponent(`(${orFilters.join(",")})`)}&select=id,hash,source,company,title,location,url,description,posted_at&order=fetched_at.desc&limit=120`
-      );
-      if (sharedRes.ok) {
+      const basePath = `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&or=${encodeURIComponent(`(${orFilters.join(",")})`)}&select=id,hash,source,company,title,location,url,description,posted_at&order=fetched_at.desc`;
+      const pageSize = 1000;
+      let offset = 0;
+      while (true) {
+        const sharedRes = await sbRest(supabaseUrl, serviceKey, basePath, {
+          headers: { Range: `${offset}-${offset + pageSize - 1}` },
+        });
+        if (!sharedRes.ok) break;
         const sharedRaw = await sharedRes.json();
-        const sharedJobs = Array.isArray(sharedRaw) ? (sharedRaw as JobItem[]) : [];
-        cachedDbCount = sharedJobs.length;
-        fetchedJobs.push(...sharedJobs);
+        const sharedPage = Array.isArray(sharedRaw) ? (sharedRaw as JobItem[]) : [];
+        cachedDbCount += sharedPage.length;
+        fetchedJobs.push(...sharedPage);
+        if (sharedPage.length < pageSize) break;
+        offset += pageSize;
       }
     }
 
@@ -1100,20 +1122,13 @@ Deno.serve(async (req) => {
     }
     const alreadyScored = new Set(existingRows.map((r) => r.job_id));
 
-    // Score at most 6 unscored finalists per click (balanced across Telegram and companies).
+    // Score up to 15 unscored finalists per click round-robin across companies and Telegram.
     const unscored = survivors.filter((s) => {
       const jid = hashToId.get(s.hash);
       return jid && !alreadyScored.has(jid);
     });
-    const unscoredTg = unscored.filter((s) => s.job.source === "telegram").slice(0, 3);
-    const pickedScore = new Set(unscoredTg);
-    const toScore = [...unscoredTg];
-    for (const s of unscored) {
-      if (toScore.length >= 6) break;
-      if (pickedScore.has(s)) continue;
-      pickedScore.add(s);
-      toScore.push(s);
-    }
+    const toScore = roundRobinPick(unscored, 15);
+    const remainingUnscored = Math.max(0, unscored.length - toScore.length);
 
     const matchesToUpsert: Array<Record<string, unknown>> = [];
     const matchPreviews: Array<{ jobId: string; company: string; title: string; score: number; level: string; url: string }> = [];
@@ -1121,8 +1136,8 @@ Deno.serve(async (req) => {
     const storeFloor = Math.min(minScore, 40);
     let matchesAboveMin = 0;
     let bestScore = 0;
-    for (let i = 0; i < toScore.length; i += 6) {
-      const chunk = toScore.slice(i, i + 6);
+    for (let i = 0; i < toScore.length; i += 15) {
+      const chunk = toScore.slice(i, i + 15);
       const prompt =
         "Score each job 0-100 against the candidate profile. Set level='above' if one seniority level above, else 'same'.\n\n" +
         `Candidate profile:\n${JSON.stringify({
@@ -1142,7 +1157,7 @@ Deno.serve(async (req) => {
             title: item.job.title,
             location: item.job.location,
             tentative_level: item.level,
-            description: item.job.description.slice(0, 900),
+            description: item.job.description.slice(0, 600),
           }))
         );
 
@@ -1221,6 +1236,7 @@ Deno.serve(async (req) => {
       live_jobs_count: liveJobsCount,
       cached_db_count: cachedDbCount,
       prefiltered_count: toScore.length,
+      remaining_unscored: remainingUnscored,
       matches_saved: matchesAboveMin,
       matches_stored: matchesToUpsert.length,
       best_score: bestScore,
