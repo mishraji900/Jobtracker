@@ -383,6 +383,9 @@ function detectAts(careersUrl: string): { type: string; slug: string; host?: str
   const workable = url.match(/apply\.workable\.com\/([A-Za-z0-9_-]+)/i);
   if (workable) return { type: "workable", slug: workable[1] };
 
+  const sr = url.match(/(?:jobs|careers)\.smartrecruiters\.com\/([A-Za-z0-9_.-]+)/i);
+  if (sr) return { type: "smartrecruiters", slug: sr[1] };
+
   return null;
 }
 
@@ -565,7 +568,7 @@ async function fetchPublicTelegramChannels(handles: string[]): Promise<JobItem[]
   return out;
 }
 
-async function triggerGitHubScanWorkflow(): Promise<{ configured: boolean; triggered: boolean }> {
+async function triggerGitHubScanWorkflow(): Promise<{ configured: boolean; triggered: boolean; error?: string }> {
   const token = (Deno.env.get("GITHUB_ACTIONS_TOKEN") ?? "").trim();
   if (!token) return { configured: false, triggered: false };
   const repo = (Deno.env.get("GITHUB_REPO") ?? "mishraji900/Jobtracker").trim();
@@ -582,9 +585,13 @@ async function triggerGitHubScanWorkflow(): Promise<{ configured: boolean; trigg
       body: JSON.stringify({ ref, inputs: { mode: "scan" } }),
       signal: AbortSignal.timeout(3500),
     });
-    return { configured: true, triggered: res.ok };
-  } catch {
-    return { configured: true, triggered: false };
+    if (!res.ok) {
+      const msg = (await res.text()).slice(0, 140);
+      return { configured: true, triggered: false, error: `GitHub dispatch HTTP ${res.status}: ${msg}` };
+    }
+    return { configured: true, triggered: true };
+  } catch (err) {
+    return { configured: true, triggered: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -604,7 +611,7 @@ async function fetchAtsOrCustomJobs(
       if (res.ok) {
         customHtml = await readLimitedText(res, 131072);
         const embedMatches = customHtml.match(
-          /https?:\/\/(?:(?:boards|job-boards(?:\.eu)?)\.greenhouse\.io|jobs(?:\.eu)?\.lever\.co|jobs\.ashbyhq\.com|apply\.workable\.com)[^\s"'<>]+/gi
+          /https?:\/\/(?:(?:boards|job-boards(?:\.eu)?)\.greenhouse\.io|jobs(?:\.eu)?\.lever\.co|jobs\.ashbyhq\.com|apply\.workable\.com|(?:jobs|careers)\.smartrecruiters\.com)[^\s"'<>]+/gi
         );
         for (const candidate of embedMatches ?? []) {
           const detected = detectAts(candidate);
@@ -710,6 +717,32 @@ async function fetchAtsOrCustomJobs(
       rawHtml: String(j.description ?? "").slice(0, 6000),
       posted_at: sanitizePostedAt(j.published_on),
     }));
+    return { jobs, mode: "ats" };
+  }
+
+  if (ats.type === "smartrecruiters") {
+    const r = await fetch(
+      `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(ats.slug)}/postings?limit=50`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    if (!r.ok) return { jobs: [], mode: "ats" };
+    const data = await r.json();
+    const jobs = (data.content ?? []).map((j: Record<string, unknown>) => {
+      const loc = (j.location as Record<string, unknown> | undefined) ?? {};
+      const id = String(j.id ?? "");
+      return {
+        source: "smartrecruiters",
+        company: companyName,
+        title: String(j.name ?? ""),
+        location: String(loc.fullLocation ?? loc.city ?? (loc.remote ? "Remote" : "")),
+        url: `https://jobs.smartrecruiters.com/${encodeURIComponent(ats.slug)}/${encodeURIComponent(id)}`,
+        description: "",
+        detailUrl: id
+          ? `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(ats.slug)}/postings/${encodeURIComponent(id)}`
+          : undefined,
+        posted_at: sanitizePostedAt(j.releasedDate),
+      };
+    });
     return { jobs, mode: "ats" };
   }
 
@@ -859,14 +892,20 @@ Deno.serve(async (req) => {
       }
     }
     fetchedJobs.push(...(await tgPublicPromise));
+    const liveJobsCount = fetchedJobs.length;
 
     // Trigger background Playwright + Telethon workflow immediately if any JS/protected site or channel needs it.
     const bgRunnerPromise =
       nonAtsSkipped > 0 || channels.length > 0
         ? triggerGitHubScanWorkflow()
-        : Promise.resolve({ configured: false, triggered: false });
+        : Promise.resolve({ configured: false, triggered: false } as {
+            configured: boolean;
+            triggered: boolean;
+            error?: string;
+          });
 
     // Query recent (last 7 days) shared jobs scoped to all user's companies and telegram channels.
+    let cachedDbCount = 0;
     const orFilters: string[] = [];
     for (const c of companies) {
       const safe = c.name.trim().replace(/[%*()"',]/g, "");
@@ -885,6 +924,7 @@ Deno.serve(async (req) => {
       if (sharedRes.ok) {
         const sharedRaw = await sharedRes.json();
         const sharedJobs = Array.isArray(sharedRaw) ? (sharedRaw as JobItem[]) : [];
+        cachedDbCount = sharedJobs.length;
         fetchedJobs.push(...sharedJobs);
       }
     }
@@ -905,6 +945,8 @@ Deno.serve(async (req) => {
       const bgRunner = await bgRunnerPromise;
       return jsonResponse({
         jobs_scanned: deduped.length,
+        live_jobs_count: liveJobsCount,
+        cached_db_count: cachedDbCount,
         prefiltered_count: 0,
         matches_saved: 0,
         companies_checked: companies.length,
@@ -915,6 +957,7 @@ Deno.serve(async (req) => {
         telegram_notified: 0,
         background_runner_configured: bgRunner.configured,
         background_runner_triggered: bgRunner.triggered,
+        background_runner_error: bgRunner.error ?? null,
       });
     }
 
@@ -929,7 +972,7 @@ Deno.serve(async (req) => {
       survivors.push(s);
     }
 
-    // Hydrate full descriptions ONLY for the <= 20 prefiltered finalists to keep CPU/RAM minimal.
+    // Hydrate full descriptions ONLY for the <= 20 prefiltered finalists (including stub DB rows < 80 chars).
     await Promise.allSettled(
       survivors.map(async (s) => {
         if (!s.job.description && s.job.detailUrl) {
@@ -937,7 +980,20 @@ Deno.serve(async (req) => {
             const dr = await fetch(s.job.detailUrl, { signal: AbortSignal.timeout(3500) });
             if (dr.ok) {
               const d = await dr.json();
-              s.job.description = stripHtml(String(d.content ?? ""));
+              const srSecs = d?.jobAd?.sections;
+              if (srSecs) {
+                const rawSr = [
+                  srSecs.jobDescription?.text,
+                  srSecs.qualifications?.text,
+                  srSecs.additionalInformation?.text,
+                ]
+                  .filter(Boolean)
+                  .join("\n");
+                s.job.description = stripHtml(rawSr);
+                if (d?.postingUrl) s.job.url = String(d.postingUrl);
+              } else {
+                s.job.description = stripHtml(String(d.content ?? ""));
+              }
             }
           } catch {
             // Keep title/location fallback if detail fetch times out.
@@ -945,20 +1001,36 @@ Deno.serve(async (req) => {
         } else if (!s.job.description && s.job.rawHtml) {
           s.job.description = stripHtml(s.job.rawHtml);
         } else if (
-          !s.job.id &&
-          s.job.source === "telegram" &&
+          s.job.description.trim().length < 80 &&
           /^https?:\/\//i.test(s.job.url) &&
           !/linkedin\.com|t\.me|telegram\.me/i.test(s.job.url)
         ) {
           try {
-            const dr = await fetch(s.job.url, {
-              headers: { "User-Agent": "JobMonitorBot/1.0 (+https://github.com/mishraji900/Jobtracker)" },
-              signal: AbortSignal.timeout(3500),
-            });
-            if (dr.ok) {
-              const body = stripHtml(await readLimitedText(dr, 40960));
-              if (body.length > 80) {
-                s.job.description = `${s.job.description}\n\n${body}`.slice(0, 1800);
+            const srMatch = s.job.url.match(/jobs\.smartrecruiters\.com\/([^/]+)\/([^-/?#]+)/i);
+            if (srMatch) {
+              const srRes = await fetch(
+                `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(srMatch[1])}/postings/${encodeURIComponent(srMatch[2])}`,
+                { signal: AbortSignal.timeout(3500) }
+              );
+              if (srRes.ok) {
+                const d = await srRes.json();
+                const srSecs = d?.jobAd?.sections;
+                const rawSr = [srSecs?.jobDescription?.text, srSecs?.qualifications?.text]
+                  .filter(Boolean)
+                  .join("\n");
+                const cleaned = stripHtml(rawSr);
+                if (cleaned.length > 40) s.job.description = cleaned;
+              }
+            } else {
+              const dr = await fetch(s.job.url, {
+                headers: { "User-Agent": "JobMonitorBot/1.0 (+https://github.com/mishraji900/Jobtracker)" },
+                signal: AbortSignal.timeout(3500),
+              });
+              if (dr.ok) {
+                const body = stripHtml(await readLimitedText(dr, 40960));
+                if (body.length > 80) {
+                  s.job.description = `${s.job.description}\n\n${body}`.slice(0, 1800);
+                }
               }
             }
           } catch {
@@ -1027,8 +1099,11 @@ Deno.serve(async (req) => {
       .slice(0, 6);
 
     const matchesToUpsert: Array<Record<string, unknown>> = [];
-    const matchPreviews: Array<{ company: string; title: string; score: number; level: string; url: string }> = [];
+    const matchPreviews: Array<{ jobId: string; company: string; title: string; score: number; level: string; url: string }> = [];
     const seenMatchJobIds = new Set<string>();
+    const storeFloor = Math.min(minScore, 40);
+    let matchesAboveMin = 0;
+    let bestScore = 0;
     for (let i = 0; i < toScore.length; i += 6) {
       const chunk = toScore.slice(i, i + 6);
       const prompt =
@@ -1059,7 +1134,8 @@ Deno.serve(async (req) => {
         const idx = Number(r.job_index);
         if (Number.isNaN(idx) || idx < 0 || idx >= chunk.length) continue;
         const score = Math.max(0, Math.min(100, Math.round(Number(r.score ?? 0))));
-        if (score < minScore) continue;
+        if (score > bestScore) bestScore = score;
+        if (score < storeFloor) continue;
         const item = chunk[idx];
         const jobId = hashToId.get(item.hash);
         if (!jobId || seenMatchJobIds.has(jobId)) continue;
@@ -1075,19 +1151,23 @@ Deno.serve(async (req) => {
           level,
           notified: false,
         });
-        matchPreviews.push({
-          company: item.job.company,
-          title: item.job.title,
-          score,
-          level,
-          url: item.job.url,
-        });
+        if (score >= minScore) {
+          matchesAboveMin++;
+          matchPreviews.push({
+            jobId,
+            company: item.job.company,
+            title: item.job.title,
+            score,
+            level,
+            url: item.job.url,
+          });
+        }
       }
     }
 
     let telegramNotified = 0;
     const botToken = (Deno.env.get("TELEGRAM_BOT_TOKEN") ?? "").trim();
-    if (matchesToUpsert.length > 0 && telegramDigestEnabled && botToken && tgLink.chat_id) {
+    if (matchPreviews.length > 0 && telegramDigestEnabled && botToken && tgLink.chat_id) {
       const lines = matchPreviews.map(
         (m, idx) =>
           `${idx + 1}. ${m.title} — ${m.company} (${m.score}/100${m.level === "above" ? ", Level-Up" : ""})\n${m.url}`
@@ -1098,8 +1178,11 @@ Deno.serve(async (req) => {
         disable_web_page_preview: true,
       });
       if (sent) {
-        telegramNotified = matchesToUpsert.length;
-        for (const row of matchesToUpsert) row.notified = true;
+        const notifiedIds = new Set(matchPreviews.map((m) => m.jobId));
+        telegramNotified = matchPreviews.length;
+        for (const row of matchesToUpsert) {
+          if (notifiedIds.has(String(row.job_id))) row.notified = true;
+        }
       }
     }
 
@@ -1118,8 +1201,12 @@ Deno.serve(async (req) => {
 
     return jsonResponse({
       jobs_scanned: deduped.length,
+      live_jobs_count: liveJobsCount,
+      cached_db_count: cachedDbCount,
       prefiltered_count: toScore.length,
-      matches_saved: matchesToUpsert.length,
+      matches_saved: matchesAboveMin,
+      matches_stored: matchesToUpsert.length,
+      best_score: bestScore,
       companies_checked: companies.length,
       ats_live_count: Math.max(0, companies.length - nonAtsSkipped),
       non_ats_skipped: nonAtsSkipped,
@@ -1128,6 +1215,7 @@ Deno.serve(async (req) => {
       telegram_notified: telegramNotified,
       background_runner_configured: bgRunner.configured,
       background_runner_triggered: bgRunner.triggered,
+      background_runner_error: bgRunner.error ?? null,
     });
   } catch (err) {
     return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);

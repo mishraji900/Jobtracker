@@ -74,6 +74,10 @@ export function MatchesScreen({ userId }: { userId: string }) {
         typeof data?.companies_checked === "number"
           ? `Checked ${data.companies_checked} site(s) (${data.ats_live_count ?? 0} live, ${data.non_ats_skipped ?? 0} browser-queued)${data.channels_checked > 0 ? ` + ${data.channels_checked} TG channel(s)` : ""}. `
           : "";
+      const sourceBreakdown =
+        typeof data?.live_jobs_count === "number" && typeof data?.cached_db_count === "number"
+          ? ` (${data.live_jobs_count} live + ${data.cached_db_count} cached DB)`
+          : "";
       const prefilteredNote =
         typeof data?.prefiltered_count === "number"
           ? ` (${data.prefiltered_count} sent to Gemini)`
@@ -82,11 +86,17 @@ export function MatchesScreen({ userId }: { userId: string }) {
         data?.telegram_notified > 0 ? ` Sent ${data.telegram_notified} alert(s) to Telegram.` : "";
       const runnerNote = data?.background_runner_triggered
         ? " Full Playwright/Telegram cloud scan started (updates in ~60–90s)."
-        : data?.non_ats_skipped > 0 && !data?.background_runner_configured
-          ? " Custom JS/protected sites need GITHUB_ACTIONS_TOKEN in Supabase Secrets to auto-trigger on Scan Now (otherwise 15-min GitHub schedule)."
-          : "";
+        : data?.background_runner_error
+          ? ` Background runner trigger failed (${data.background_runner_error}).`
+          : data?.non_ats_skipped > 0 && !data?.background_runner_configured
+            ? " Custom JS/protected sites need GITHUB_ACTIONS_TOKEN in Supabase Secrets to auto-trigger on Scan Now (otherwise 15-min GitHub schedule)."
+            : "";
+      const matchSummary =
+        (data?.matches_saved ?? 0) === 0 && (data?.matches_stored ?? 0) > 0
+          ? `0 scored ${minScoreFilter}+ (saved ${data.matches_stored} lower-scoring, best: ${data.best_score}/100 — lower Min score to view)`
+          : `added ${data?.matches_saved ?? 0} new matches`;
       setScanNotice(
-        `${sitesPart}Scanned ${data?.jobs_scanned ?? 0} jobs${prefilteredNote}, added ${data?.matches_saved ?? 0} new matches.${tgNote}${runnerNote}`
+        `${sitesPart}Scanned ${data?.jobs_scanned ?? 0} jobs${sourceBreakdown}${prefilteredNote}, ${matchSummary}.${tgNote}${runnerNote}`
       );
       if (data?.background_runner_triggered) {
         if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
