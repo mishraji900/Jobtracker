@@ -500,26 +500,31 @@ Deno.serve(async (req) => {
       }
     }
 
-    // Deduplicate synchronously before prefilter; compute SHA-1 only for the <=20 survivors.
+    // Deduplicate synchronously by (company|title|url) so live ATS and shared DB jobs match.
     const deduped: JobItem[] = [];
     const seenKey = new Set<string>();
     for (const job of fetchedJobs) {
       if (!job.title || !job.url) continue;
-      const key = job.hash || `${job.company}|${job.title}|${job.url}`;
+      const key = `${job.company}|${job.title}|${job.url}`;
       if (seenKey.has(key)) continue;
       seenKey.add(key);
       deduped.push(job);
     }
 
-    const survivors = prefilterJobs(deduped, profile);
-    if (survivors.length === 0) {
+    const rawSurvivors = prefilterJobs(deduped, profile);
+    if (rawSurvivors.length === 0) {
       return jsonResponse({ jobs_scanned: deduped.length, matches_saved: 0, non_ats_skipped: nonAtsSkipped });
     }
 
-    for (const s of survivors) {
+    const survivors: typeof rawSurvivors = [];
+    const seenHashes = new Set<string>();
+    for (const s of rawSurvivors) {
       if (!s.hash) {
         s.hash = await digestHex("SHA-1", `${s.job.company}${s.job.title}${s.job.url}`);
       }
+      if (seenHashes.has(s.hash)) continue;
+      seenHashes.add(s.hash);
+      survivors.push(s);
     }
 
     const jobRows = survivors.map((s) => ({
@@ -559,6 +564,7 @@ Deno.serve(async (req) => {
     });
 
     const matchesToUpsert: Array<Record<string, unknown>> = [];
+    const seenMatchJobIds = new Set<string>();
     for (let i = 0; i < toScore.length; i += 20) {
       const chunk = toScore.slice(i, i + 20);
       const prompt =
@@ -592,7 +598,8 @@ Deno.serve(async (req) => {
         if (score < minScore) continue;
         const item = chunk[idx];
         const jobId = hashToId.get(item.hash);
-        if (!jobId) continue;
+        if (!jobId || seenMatchJobIds.has(jobId)) continue;
+        seenMatchJobIds.add(jobId);
         matchesToUpsert.push({
           user_id: userId,
           job_id: jobId,
@@ -607,11 +614,14 @@ Deno.serve(async (req) => {
     }
 
     if (matchesToUpsert.length > 0) {
-      await sbRest(supabaseUrl, serviceKey, "matches?on_conflict=user_id,job_id", {
+      const upsertMatchesRes = await sbRest(supabaseUrl, serviceKey, "matches?on_conflict=user_id,job_id", {
         method: "POST",
         headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
         body: JSON.stringify(matchesToUpsert),
       });
+      if (!upsertMatchesRes.ok) {
+        throw new Error(`Supabase matches upsert failed: ${await upsertMatchesRes.text()}`);
+      }
     }
 
     return jsonResponse({
