@@ -393,17 +393,23 @@ class SupabaseMatchStore:
         """Return the subset of job_ids already stored in public.matches for user_id."""
         if not job_ids:
             return set()
-        id_list = ",".join(job_ids)
-        query = urllib_parse.urlencode(
-            {
-                "user_id": f"eq.{user_id}",
-                "job_id": f"in.({id_list})",
-                "select": "job_id",
-            }
-        )
-        req = self._request(f"{self.base_url}/rest/v1/matches?{query}", method="GET")
-        rows = self._open_json(req)
-        return {str(r["job_id"]) for r in rows if isinstance(r, dict)}
+        found: set[str] = set()
+        chunk_size = 50
+        for start in range(0, len(job_ids), chunk_size):
+            id_list = ",".join(job_ids[start : start + chunk_size])
+            query = urllib_parse.urlencode(
+                {
+                    "user_id": f"eq.{user_id}",
+                    "job_id": f"in.({id_list})",
+                    "select": "job_id",
+                }
+            )
+            req = self._request(f"{self.base_url}/rest/v1/matches?{query}", method="GET")
+            rows = self._open_json(req)
+            for r in rows:
+                if isinstance(r, dict) and r.get("job_id"):
+                    found.add(str(r["job_id"]))
+        return found
 
     def upsert_matches(self, matches: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         """Persist scored matches (score >= min_score) into public.matches."""

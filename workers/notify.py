@@ -170,14 +170,17 @@ class SupabaseNotifyStore:
         """Mark delivered matches as notified=true."""
         if not match_ids:
             return
-        query = urllib_parse.urlencode({"id": f"in.({','.join(match_ids)})"})
-        req = self._request(
-            f"{self.base_url}/rest/v1/matches?{query}",
-            method="PATCH",
-            data=json.dumps({"notified": True}).encode("utf-8"),
-        )
-        with self.http_opener(req):
-            pass
+        chunk_size = 50
+        for start in range(0, len(match_ids), chunk_size):
+            chunk = match_ids[start : start + chunk_size]
+            query = urllib_parse.urlencode({"id": f"in.({','.join(chunk)})"})
+            req = self._request(
+                f"{self.base_url}/rest/v1/matches?{query}",
+                method="PATCH",
+                data=json.dumps({"notified": True}).encode("utf-8"),
+            )
+            with self.http_opener(req):
+                pass
 
     def set_user_telegram_chat_id(self, user_id: str, chat_id: str) -> None:
         """Link a user's Telegram chat_id in public.users."""

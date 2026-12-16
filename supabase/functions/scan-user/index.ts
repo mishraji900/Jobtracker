@@ -1201,16 +1201,24 @@ Deno.serve(async (req) => {
       }
     }
 
-    const jobIds = Array.from(hashToId.values());
-    let existingRows: Array<{ job_id: string }> = [];
-    if (jobIds.length > 0) {
-      const existingRes = await sbRest(
-        supabaseUrl,
-        serviceKey,
-        `matches?user_id=eq.${userId}&job_id=in.(${jobIds.join(",")})&select=job_id`
-      );
-      const existingRaw = await existingRes.json();
-      existingRows = Array.isArray(existingRaw) ? (existingRaw as Array<{ job_id: string }>) : [];
+    const existingRows: Array<{ job_id: string }> = [];
+    {
+      const baseMatchPath = `matches?user_id=eq.${userId}&select=job_id`;
+      const pageSize = 1000;
+      let offset = 0;
+      while (true) {
+        const existingRes = await sbRest(supabaseUrl, serviceKey, baseMatchPath, {
+          headers: { Range: `${offset}-${offset + pageSize - 1}` },
+        });
+        if (!existingRes.ok) {
+          throw new Error(`Supabase existing matches lookup failed: ${await existingRes.text()}`);
+        }
+        const existingRaw = await existingRes.json();
+        const page = Array.isArray(existingRaw) ? (existingRaw as Array<{ job_id: string }>) : [];
+        existingRows.push(...page);
+        if (page.length < pageSize) break;
+        offset += pageSize;
+      }
     }
     const alreadyScored = new Set(existingRows.map((r) => r.job_id));
 

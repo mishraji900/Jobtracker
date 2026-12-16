@@ -225,6 +225,24 @@ class TestMatchPipeline(unittest.TestCase):
             self.assertEqual(cache.get("r1", "j1", now_ts=1_000_000.0 + 3600), {"score": 85})
             self.assertIsNone(cache.get("r1", "j1", now_ts=1_000_000.0 + 8 * 24 * 60 * 60))
 
+    def test_get_existing_matched_job_ids_chunks_large_lists(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_opener(req):
+            seen_urls.append(req.full_url)
+            idx = len(seen_urls)
+            return _FakeHTTPResponse(json.dumps([{"job_id": f"id-{idx}"}]).encode("utf-8"))
+
+        store = match.SupabaseMatchStore(
+            "https://example.supabase.co",
+            "service-key",
+            http_opener=fake_opener,
+        )
+        job_ids = [f"uuid-{i:04d}" for i in range(120)]
+        found = store.get_existing_matched_job_ids("user-1", job_ids)
+        self.assertEqual(len(seen_urls), 3)
+        self.assertEqual(found, {"id-1", "id-2", "id-3"})
+
 
 if __name__ == "__main__":
     unittest.main()
