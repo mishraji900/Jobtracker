@@ -20,13 +20,27 @@ export function LoginScreen() {
     setError(null);
     setMessage(null);
 
+    const normalizedEmail = email.trim().toLowerCase();
+    const redirectTo = new URL(import.meta.env.BASE_URL || "/", window.location.origin).toString();
+
     try {
       if (isSignUp) {
-        const { error: signUpErr } = await supabase.auth.signUp({ email, password });
+        const { data, error: signUpErr } = await supabase.auth.signUp({
+          email: normalizedEmail,
+          password,
+          options: { emailRedirectTo: redirectTo },
+        });
         if (signUpErr) throw signUpErr;
+        // Supabase returns empty identities[] when email already exists (with confirmation enabled).
+        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          throw new Error("This email is already registered. Please sign in instead.");
+        }
         setMessage("Check your inbox to confirm your account, or sign in if confirmation is disabled.");
       } else {
-        const { error: signInErr } = await supabase.auth.signInWithPassword({ email, password });
+        const { error: signInErr } = await supabase.auth.signInWithPassword({
+          email: normalizedEmail,
+          password,
+        });
         if (signInErr) throw signInErr;
       }
     } catch (err) {
@@ -37,15 +51,20 @@ export function LoginScreen() {
   }
 
   async function handleMagicLink() {
-    if (!email.trim()) {
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail) {
       setError("Enter your email first.");
       return;
     }
     setLoading(true);
     setError(null);
     setMessage(null);
+    const redirectTo = new URL(import.meta.env.BASE_URL || "/", window.location.origin).toString();
     try {
-      const { error: otpErr } = await supabase.auth.signInWithOtp({ email });
+      const { error: otpErr } = await supabase.auth.signInWithOtp({
+        email: normalizedEmail,
+        options: { emailRedirectTo: redirectTo, shouldCreateUser: false },
+      });
       if (otpErr) throw otpErr;
       setMessage("Magic link sent. Check your email.");
     } catch (err) {

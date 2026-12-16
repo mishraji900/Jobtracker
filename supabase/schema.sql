@@ -93,6 +93,7 @@ create table if not exists public.runs (
 
 -- Deduplication key: sha1(company + title + url)
 create unique index if not exists jobs_hash_uidx on public.jobs (hash);
+create unique index if not exists users_email_uidx on public.users (lower(email)) where email is not null;
 
 create index if not exists resumes_user_id_idx on public.resumes (user_id);
 create index if not exists companies_user_id_idx on public.companies (user_id);

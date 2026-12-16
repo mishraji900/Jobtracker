@@ -70,6 +70,11 @@ class TestSchemaSQL(unittest.TestCase):
             r"create\s+unique\s+index\s+if\s+not\s+exists\s+\w+\s+on\s+public\.jobs\s*\(\s*hash\s*\)",
             "Missing unique index on public.jobs(hash)",
         )
+        self.assertRegex(
+            self.sql,
+            r"create\s+unique\s+index\s+if\s+not\s+exists\s+\w+\s+on\s+public\.users\s*\(\s*lower\(email\)\s*\)",
+            "Missing unique index on public.users(lower(email))",
+        )
 
     def test_rls_enabled_on_every_table(self) -> None:
         for table in EXPECTED_TABLES:
