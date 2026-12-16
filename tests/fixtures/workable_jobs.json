@@ -1,0 +1,24 @@
+{
+  "jobs": [
+    {
+      "title": "Backend Python Developer",
+      "city": "Austin",
+      "state": "TX",
+      "country": "United States",
+      "telecommuting": true,
+      "url": "https://apply.workable.com/delta/j/ABC123/",
+      "description": "<p>Build FastAPI microservices.</p>",
+      "published_on": "2026-12-08"
+    },
+    {
+      "title": "QA Engineer",
+      "city": "",
+      "state": "",
+      "country": "",
+      "telecommuting": true,
+      "shortlink": "https://apply.workable.com/j/XYZ999",
+      "description": "<p>Automated test suites.</p>",
+      "published_on": null
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "text": "{\"results\": [{\"job_index\": 0, \"score\": 86, \"matched_skills\": [\"Python\", \"PostgreSQL\", \"FastAPI\"], \"missing_skills\": [\"Kafka\"], \"resume_edits_to_reach_90\": [\"Highlight event-driven queue throughput metrics\"], \"level\": \"same\"}, {\"job_index\": 1, \"score\": 78, \"matched_skills\": [\"Python\", \"Distributed Systems\", \"AWS\"], \"missing_skills\": [\"Go\", \"Multi-region architecture\"], \"resume_edits_to_reach_90\": [\"Emphasize cross-team RFC leadership\"], \"level\": \"above\"}, {\"job_index\": 2, \"score\": 54, \"matched_skills\": [\"Docker\"], \"missing_skills\": [\"Java\", \"Spring Boot\"], \"resume_edits_to_reach_90\": [\"Add JVM production experience\"], \"level\": \"same\"}]}"
+          }
+        ]
+      }
+    }
+  ]
+}

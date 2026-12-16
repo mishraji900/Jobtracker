@@ -1,0 +1,13 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "text": "{\"seniority\": \"senior\", \"years\": 6.5, \"skills\": [\"Python\", \"PostgreSQL\", \"Distributed Systems\", \"AWS\", \"Docker\", \"FastAPI\"], \"work_experience\": [{\"title\": \"Senior Backend Engineer\", \"company\": \"FinPay\", \"duration_years\": 3.5, \"dates\": \"2023-05 - Present\", \"highlights\": [\"Led migration of ledger service to Python and PostgreSQL\", \"Cut p99 API latency by 40%\"]}, {\"title\": \"Software Engineer\", \"company\": \"CloudCore\", \"duration_years\": 3.0, \"dates\": \"2020-04 - 2023-04\", \"highlights\": [\"Built ingestion pipelines on AWS and Docker\"]}], \"education\": [{\"degree\": \"B.S.\", \"field\": \"Computer Science\", \"institution\": \"State University\", \"year\": \"2020\"}], \"titles\": [\"Senior Backend Engineer\", \"Software Engineer\"], \"domains\": [\"Fintech\", \"Cloud Infrastructure\"], \"target_titles_one_level_above\": [\"Staff Backend Engineer\", \"Principal Software Engineer\", \"Engineering Manager\"]}"
+          }
+        ]
+      }
+    }
+  ]
+}

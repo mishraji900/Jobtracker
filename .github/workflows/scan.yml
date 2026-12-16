@@ -1,0 +1,62 @@
+name: Job Monitor Scan & Digest
+
+on:
+  schedule:
+    # Scans and stores valid jobs (80+) every 4 hours without emailing.
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode"
+        required: true
+        default: "scan"
+        type: choice
+        options:
+          - scan
+          - all
+          - digest
+          - auto
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          playwright install chromium --with-deps
+
+      - name: Restore score and budget cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .match_score_cache.json
+            .gemini_budget.json
+          key: job-monitor-cache-${{ github.run_id }}
+          restore-keys: |
+            job-monitor-cache-
+
+      - name: Execute Job Monitor
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          GEMINI_DAILY_BUDGET: ${{ vars.GEMINI_DAILY_BUDGET || '50' }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'scan' }}"
+          python -m workers.run_scan --mode "$MODE"

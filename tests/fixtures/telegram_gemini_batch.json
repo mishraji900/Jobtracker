@@ -1,0 +1,13 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "text": "{\"jobs\": [{\"message_index\": 0, \"is_job\": true, \"company\": \"NovaPay\", \"title\": \"Senior Python Backend Engineer\", \"location\": \"Remote (EU/US)\", \"url\": \"https://novapay.example/jobs/42\", \"description\": \"FastAPI, PostgreSQL, async workers\", \"posted_at\": \"2026-12-14T10:00:00Z\"}, {\"message_index\": 1, \"is_job\": false, \"company\": \"\", \"title\": \"\", \"location\": \"\", \"url\": \"\", \"description\": \"\", \"posted_at\": \"\"}, {\"message_index\": 2, \"is_job\": true, \"company\": \"\", \"title\": \"Staff Data Engineer\", \"location\": \"Berlin\", \"url\": \"\", \"description\": \"Spark and Kafka pipelines\", \"posted_at\": \"\"}]}"
+          }
+        ]
+      }
+    }
+  ]
+}

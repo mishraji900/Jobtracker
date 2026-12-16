@@ -1,0 +1,23 @@
+[
+  {
+    "id": "lev-1",
+    "text": "Platform Engineer",
+    "categories": {
+      "team": "Core",
+      "location": "New York, NY"
+    },
+    "workplaceType": "hybrid",
+    "hostedUrl": "https://jobs.lever.co/beta/lev-1",
+    "descriptionPlain": "Design reliable APIs in Python and Go.",
+    "createdAt": 1796112000000
+  },
+  {
+    "id": "lev-2",
+    "text": "Data Engineer",
+    "categories": {},
+    "workplaceType": "remote",
+    "hostedUrl": "https://jobs.lever.co/beta/lev-2",
+    "description": "<p>Manage dbt and Warehouse pipelines.</p>",
+    "createdAt": null
+  }
+]

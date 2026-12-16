@@ -1,0 +1,13 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "text": "{\"jobs\": [{\"title\": \"Senior ML Engineer\", \"location\": \"Remote\", \"url\": \"/careers/ml-engineer\", \"description\": \"PyTorch inference optimization\", \"posted_at\": \"2026-12-12\"}, {\"title\": \"Site Reliability Engineer\", \"location\": \"London, UK\", \"url\": \"https://custom.example.com/careers/sre\", \"description\": \"Observability and incident response\", \"posted_at\": \"\"}]}"
+          }
+        ]
+      }
+    }
+  ]
+}

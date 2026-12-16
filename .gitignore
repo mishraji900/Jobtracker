@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets & local worker state
+.env
+.env.local
+app/.env
+app/.env.local
+*.env.production
+.gemini_budget.json
+.match_score_cache.json
+.telegram_state.json
+.linkedin_imap_state.json
+
+# Frontend
+app/node_modules/
+app/dist/

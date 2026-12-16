@@ -1,0 +1,21 @@
+{
+  "jobs": [
+    {
+      "id": 1001,
+      "title": "Senior Backend Engineer",
+      "location": { "name": "Remote - US" },
+      "absolute_url": "https://boards.greenhouse.io/acme/jobs/1001",
+      "content": "&lt;p&gt;Build &lt;strong&gt;Python&lt;/strong&gt; services.&lt;/p&gt;&lt;ul&gt;&lt;li&gt;PostgreSQL&lt;/li&gt;&lt;/ul&gt;",
+      "first_published": "2026-12-01T10:00:00-05:00",
+      "updated_at": "2026-12-02T12:00:00-05:00"
+    },
+    {
+      "id": 1002,
+      "title": "Staff Infrastructure Engineer",
+      "location": { "name": "San Francisco, CA" },
+      "absolute_url": "https://boards.greenhouse.io/acme/jobs/1002",
+      "content": "<p>Own Kubernetes and Terraform.</p>",
+      "updated_at": "2026-12-03T08:30:00Z"
+    }
+  ]
+}

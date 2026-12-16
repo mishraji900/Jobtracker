@@ -1,0 +1,23 @@
+{
+  "jobs": [
+    {
+      "id": "ash-1",
+      "title": "Founding Systems Engineer",
+      "location": "Remote",
+      "isRemote": true,
+      "isListed": true,
+      "jobUrl": "https://jobs.ashbyhq.com/gamma/ash-1",
+      "descriptionPlain": "Rust and distributed storage systems.",
+      "publishedAt": "2026-12-10T09:00:00.000Z"
+    },
+    {
+      "id": "ash-hidden",
+      "title": "Internal Draft Role",
+      "location": "NYC",
+      "isListed": false,
+      "jobUrl": "https://jobs.ashbyhq.com/gamma/ash-hidden",
+      "descriptionPlain": "Should not appear.",
+      "publishedAt": "2026-12-11T09:00:00.000Z"
+    }
+  ]
+}
