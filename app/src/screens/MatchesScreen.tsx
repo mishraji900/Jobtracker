@@ -59,9 +59,17 @@ export function MatchesScreen({ userId }: { userId: string }) {
         body: { action: "scan_now" },
       });
       if (fnErr) {
-        throw new Error(
-          fnErr.message || "Deploy Supabase Edge Function 'scan-user' to enable instant in-app scans."
-        );
+        let detail = fnErr.message;
+        try {
+          const ctx = (fnErr as { context?: Response }).context;
+          if (ctx) {
+            const errJson = await ctx.json();
+            if (errJson?.error) detail = String(errJson.error);
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+        throw new Error(detail || "Instant scan failed.");
       }
       if (data?.error) throw new Error(String(data.error));
       await loadMatches();

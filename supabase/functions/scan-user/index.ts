@@ -142,15 +142,17 @@ function normalizeText(text: string): string {
 }
 
 function stripHtml(raw: string): string {
+  // Truncate before regex stripping so huge ATS HTML blobs do not burn Edge Function CPU.
   return normalizeText(
     raw
+      .slice(0, 6000)
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
       .replace(/&amp;/g, "&")
       .replace(/&quot;/g, '"')
       .replace(/&#39;/g, "'")
       .replace(/<[^>]+>/g, " ")
-  );
+  ).slice(0, 1800);
 }
 
 async function digestHex(algo: "SHA-1" | "SHA-256", input: string): Promise<string> {
@@ -324,7 +326,7 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
       title: String(j.text ?? ""),
       location: String((j.categories as Record<string, unknown> | undefined)?.location ?? j.workplaceType ?? ""),
       url: String(j.hostedUrl ?? j.applyUrl ?? ""),
-      description: normalizeText(String(j.descriptionPlain ?? stripHtml(String(j.description ?? "")))),
+      description: normalizeText(String(j.descriptionPlain ?? "").slice(0, 2000) || stripHtml(String(j.description ?? ""))).slice(0, 1800),
       posted_at: typeof j.createdAt === "number" ? new Date(j.createdAt).toISOString() : null,
     }));
   }
@@ -341,7 +343,7 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
         title: String(j.title ?? ""),
         location: String(j.location ?? j.locationName ?? (j.isRemote ? "Remote" : "")),
         url: String(j.jobUrl ?? j.applyUrl ?? ""),
-        description: normalizeText(String(j.descriptionPlain ?? stripHtml(String(j.descriptionHtml ?? "")))),
+        description: normalizeText(String(j.descriptionPlain ?? "").slice(0, 2000) || stripHtml(String(j.descriptionHtml ?? ""))).slice(0, 1800),
         posted_at: sanitizePostedAt(j.publishedAt),
       }));
   }
@@ -377,8 +379,7 @@ function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array
 
   const scored = jobs.map((job) => {
     const title = job.title.toLowerCase();
-    const hay = `${title}\n${job.description}`.toLowerCase();
-    const hayTokens = tokenize(hay);
+    const hay = `${title}\n${job.description.slice(0, 1500)}`.toLowerCase();
     const skillHits = skills.filter((sk) => hay.includes(sk)).length;
     const skillScore = skills.length ? skillHits / skills.length : 0;
 
@@ -415,7 +416,8 @@ function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array
   scored.sort((a, b) => b.score - a.score);
   const positive = scored.filter((s) => s.score > 0);
   if (positive.length === 0) return [];
-  const keepCount = Math.max(1, Math.ceil(scored.length * 0.3));
+  // Keep up to top 30% capped at 20 per instant click so Edge Function finishes quickly.
+  const keepCount = Math.min(20, Math.max(1, Math.ceil(scored.length * 0.3)));
   return positive.slice(0, keepCount);
 }
 
@@ -483,9 +485,10 @@ Deno.serve(async (req) => {
     const sharedRes = await sbRest(
       supabaseUrl,
       serviceKey,
-      `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&select=id,hash,source,company,title,location,url,description,posted_at&limit=300`
+      `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&select=id,hash,source,company,title,location,url,description,posted_at&order=fetched_at.desc&limit=100`
     );
-    const sharedJobs = (await sharedRes.json()) as JobItem[];
+    const sharedRaw = await sharedRes.json();
+    const sharedJobs = Array.isArray(sharedRaw) ? (sharedRaw as JobItem[]) : [];
     const companyNames = new Set(companies.map((c) => c.name.toLowerCase().trim()));
     const hasTg = channels.length > 0;
     for (const sj of sharedJobs) {
@@ -497,20 +500,26 @@ Deno.serve(async (req) => {
       }
     }
 
-    // Deduplicate by sha1(company + title + url).
+    // Deduplicate synchronously before prefilter; compute SHA-1 only for the <=20 survivors.
     const deduped: JobItem[] = [];
-    const seenHash = new Set<string>();
+    const seenKey = new Set<string>();
     for (const job of fetchedJobs) {
       if (!job.title || !job.url) continue;
-      const h = job.hash || (await digestHex("SHA-1", `${job.company}${job.title}${job.url}`));
-      if (seenHash.has(h)) continue;
-      seenHash.add(h);
-      deduped.push({ ...job, hash: h });
+      const key = job.hash || `${job.company}|${job.title}|${job.url}`;
+      if (seenKey.has(key)) continue;
+      seenKey.add(key);
+      deduped.push(job);
     }
 
     const survivors = prefilterJobs(deduped, profile);
     if (survivors.length === 0) {
       return jsonResponse({ jobs_scanned: deduped.length, matches_saved: 0, non_ats_skipped: nonAtsSkipped });
+    }
+
+    for (const s of survivors) {
+      if (!s.hash) {
+        s.hash = await digestHex("SHA-1", `${s.job.company}${s.job.title}${s.job.url}`);
+      }
     }
 
     const jobRows = survivors.map((s) => ({
@@ -528,6 +537,9 @@ Deno.serve(async (req) => {
       headers: { Prefer: "resolution=merge-duplicates,return=representation" },
       body: JSON.stringify(jobRows),
     });
+    if (!upsertJobsRes.ok) {
+      throw new Error(`Supabase jobs upsert failed: ${await upsertJobsRes.text()}`);
+    }
     const savedJobs = (await upsertJobsRes.json()) as Array<{ id: string; hash: string }>;
     const hashToId = new Map(savedJobs.map((r) => [r.hash, r.id]));
 
@@ -537,7 +549,8 @@ Deno.serve(async (req) => {
       serviceKey,
       `matches?user_id=eq.${userId}&job_id=in.(${jobIds.join(",")})&select=job_id`
     );
-    const existingRows = (await existingRes.json()) as Array<{ job_id: string }>;
+    const existingRaw = await existingRes.json();
+    const existingRows = Array.isArray(existingRaw) ? (existingRaw as Array<{ job_id: string }>) : [];
     const alreadyScored = new Set(existingRows.map((r) => r.job_id));
 
     const toScore = survivors.filter((s) => {
