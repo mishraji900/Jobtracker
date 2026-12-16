@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from typing import Any, Callable, Mapping
@@ -41,6 +41,15 @@ class SupabaseRunStore:
             method="PATCH",
             data=json.dumps({"last_message_id": last_message_id}).encode("utf-8"),
         )
+        with self.http_opener(req):
+            pass
+
+    def delete_older_than(self, table: str, column: str, cutoff_iso: str) -> None:
+        """Delete rows older than cutoff_iso for 1-week rolling retention."""
+        from urllib import parse as urllib_parse
+
+        query = urllib_parse.urlencode({column: f"lt.{cutoff_iso}"})
+        req = self._request(f"{self.base_url}/rest/v1/{table}?{query}", method="DELETE")
         with self.http_opener(req):
             pass
 
@@ -87,8 +96,20 @@ class SupabaseRunStore:
         )
 
 
-def _utc_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+def _utc_iso(dt: datetime | None = None) -> str:
+    return (dt or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z")
+
+
+def prune_expired_records(store: Any, retention_days: int = 7, now_utc: datetime | None = None) -> None:
+    """Remove matches and jobs older than retention_days so the app refreshes weekly."""
+    if not hasattr(store, "delete_older_than"):
+        return
+    cutoff = _utc_iso((now_utc or datetime.now(timezone.utc)) - timedelta(days=retention_days))
+    for table, col in (("matches", "created_at"), ("jobs", "fetched_at")):
+        try:
+            store.delete_older_than(table, col, cutoff)
+        except Exception:
+            pass
 
 
 def _budget_calls_used(budget: DailyBudget) -> int:
@@ -117,6 +138,7 @@ def run_scan_cycle(
             notify.sync_telegram_bot_links(http_opener=http_opener)
         except Exception:
             pass
+    prune_expired_records(store, retention_days=7)
     budget = DailyBudget(cfg.gemini_daily_budget, cfg.budget_file)
 
     resumes_rows = store.fetch_table("resumes", "id,user_id,raw_text,profile_json,updated_at")

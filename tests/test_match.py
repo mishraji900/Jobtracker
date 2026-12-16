@@ -218,6 +218,13 @@ class TestMatchPipeline(unittest.TestCase):
         survivors = match.prefilter_jobs([dup_a, dup_b], self.profile, keep_ratio=1.0)
         self.assertEqual(len(survivors), 1)
 
+    def test_score_cache_expires_after_seven_days(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = match.ScoreCache(Path(tmp) / "cache.json", ttl_seconds=7 * 24 * 60 * 60)
+            cache.set("r1", "j1", {"score": 85}, now_ts=1_000_000.0)
+            self.assertEqual(cache.get("r1", "j1", now_ts=1_000_000.0 + 3600), {"score": 85})
+            self.assertIsNone(cache.get("r1", "j1", now_ts=1_000_000.0 + 8 * 24 * 60 * 60))
+
 
 if __name__ == "__main__":
     unittest.main()

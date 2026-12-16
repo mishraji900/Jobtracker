@@ -1,11 +1,13 @@
-import { useEffect, useState } from "react";
-import { ChevronDown, ChevronUp, ExternalLink } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { ChevronDown, ChevronUp, ExternalLink, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { supabase } from "@/lib/supabase";
 import type { MatchRow } from "@/types";
+
+const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function MatchesScreen({ userId }: { userId: string }) {
   const [matches, setMatches] = useState<MatchRow[]>([]);
@@ -14,39 +16,68 @@ export function MatchesScreen({ userId }: { userId: string }) {
   const [minScoreFilter, setMinScoreFilter] = useState(80);
   const [savedMinScore, setSavedMinScore] = useState(80);
   const [savingScore, setSavingScore] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [scoreNotice, setScoreNotice] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    async function load() {
-      const [matchesRes, settingsRes] = await Promise.all([
-        supabase
-          .from("matches")
-          .select("*, jobs(id,source,company,title,location,url,description,posted_at,fetched_at)")
-          .eq("user_id", userId)
-          .order("score", { ascending: false }),
-        supabase.from("settings").select("min_score").eq("user_id", userId).maybeSingle(),
-      ]);
-      if (!active) return;
-      if (matchesRes.error) {
-        setError(matchesRes.error.message);
-      } else {
-        setMatches((matchesRes.data ?? []) as MatchRow[]);
-      }
-      if (settingsRes.data && typeof settingsRes.data.min_score === "number") {
-        setMinScoreFilter(settingsRes.data.min_score);
-        setSavedMinScore(settingsRes.data.min_score);
-      }
-      setLoading(false);
+  const loadMatches = useCallback(async () => {
+    const sevenDaysAgo = new Date(Date.now() - ONE_WEEK_MS).toISOString();
+    const [matchesRes, settingsRes] = await Promise.all([
+      supabase
+        .from("matches")
+        .select("*, jobs(id,source,company,title,location,url,description,posted_at,fetched_at)")
+        .eq("user_id", userId)
+        .gte("created_at", sevenDaysAgo)
+        .order("score", { ascending: false }),
+      supabase.from("settings").select("min_score").eq("user_id", userId).maybeSingle(),
+    ]);
+    if (matchesRes.error) {
+      setError(matchesRes.error.message);
+    } else {
+      setMatches((matchesRes.data ?? []) as MatchRow[]);
     }
-    load();
-    return () => {
-      active = false;
-    };
+    if (settingsRes.data && typeof settingsRes.data.min_score === "number") {
+      setMinScoreFilter(settingsRes.data.min_score);
+      setSavedMinScore(settingsRes.data.min_score);
+    }
+    setLoading(false);
   }, [userId]);
+
+  useEffect(() => {
+    loadMatches();
+  }, [loadMatches]);
+
+  async function handleScanNow() {
+    setScanning(true);
+    setScanNotice(null);
+    setError(null);
+    try {
+      const { data, error: fnErr } = await supabase.functions.invoke("scan-user", {
+        body: { action: "scan_now" },
+      });
+      if (fnErr) {
+        throw new Error(
+          fnErr.message || "Deploy Supabase Edge Function 'scan-user' to enable instant in-app scans."
+        );
+      }
+      if (data?.error) throw new Error(String(data.error));
+      await loadMatches();
+      const extra =
+        data?.non_ats_skipped > 0
+          ? ` (${data.non_ats_skipped} custom/Playwright site(s) sync via the 15-min background runner)`
+          : "";
+      setScanNotice(
+        `Scanned ${data?.jobs_scanned ?? 0} jobs, added ${data?.matches_saved ?? 0} new matches.${extra}`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Instant scan failed.");
+    } finally {
+      setScanning(false);
+    }
+  }
 
   async function handleSaveMinScore() {
     setSavingScore(true);
@@ -92,10 +123,14 @@ export function MatchesScreen({ userId }: { userId: string }) {
         <div>
           <h2 className="text-xl font-semibold">Valid Jobs ({visible.length})</h2>
           <p className="text-sm text-muted-foreground">
-            Matched roles scoring {minScoreFilter}+ with full job details, skill gaps, and resume edits.
+            Roles from the last 7 days (refreshes weekly) scoring {minScoreFilter}+.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" onClick={handleScanNow} disabled={scanning}>
+            <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
+            {scanning ? "Scanning..." : "Scan Now"}
+          </Button>
           {(["all", "same", "above"] as const).map((lv) => (
             <Button
               key={lv}
@@ -139,13 +174,14 @@ export function MatchesScreen({ userId }: { userId: string }) {
         </div>
       </div>
 
+      {scanNotice && <p className="text-sm text-emerald-700">{scanNotice}</p>}
       {error && <p className="text-sm text-destructive">{error}</p>}
       {loading ? (
         <p className="text-sm text-muted-foreground">Loading valid jobs...</p>
       ) : visible.length === 0 ? (
         <Card>
           <CardContent className="pt-6 text-sm text-muted-foreground">
-            No jobs scoring {minScoreFilter}+ found yet. Lower Min score, save it as default, or run a scan (`python -m workers.run_scan`).
+            No jobs from the last 7 days scoring {minScoreFilter}+ yet. Click <strong>Scan Now</strong>, lower Min score, or wait for the 15-minute background scan.
           </CardContent>
         </Card>
       ) : (

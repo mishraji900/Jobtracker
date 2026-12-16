@@ -1,0 +1,612 @@
+// Instant per-user resume parser and ATS job scanner Edge Function (Supabase Free Tier).
+// Deploy with: npx supabase functions deploy scan-user --no-verify-jwt
+// Set secret GEMINI_API_KEY in Supabase Dashboard -> Edge Functions -> Secrets.
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+const RESUME_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    seniority: {
+      type: "STRING",
+      enum: [
+        "intern",
+        "junior",
+        "mid",
+        "senior",
+        "staff",
+        "principal",
+        "lead",
+        "manager",
+        "director",
+        "executive",
+      ],
+    },
+    years: { type: "NUMBER" },
+    skills: { type: "ARRAY", items: { type: "STRING" } },
+    work_experience: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          title: { type: "STRING" },
+          company: { type: "STRING" },
+          duration_years: { type: "NUMBER" },
+          dates: { type: "STRING" },
+          highlights: { type: "ARRAY", items: { type: "STRING" } },
+        },
+        required: ["title", "company", "duration_years", "dates", "highlights"],
+      },
+    },
+    education: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          degree: { type: "STRING" },
+          field: { type: "STRING" },
+          institution: { type: "STRING" },
+          year: { type: "STRING" },
+        },
+        required: ["degree", "field", "institution", "year"],
+      },
+    },
+    titles: { type: "ARRAY", items: { type: "STRING" } },
+    domains: { type: "ARRAY", items: { type: "STRING" } },
+    target_titles_one_level_above: { type: "ARRAY", items: { type: "STRING" } },
+  },
+  required: [
+    "seniority",
+    "years",
+    "skills",
+    "work_experience",
+    "education",
+    "titles",
+    "domains",
+    "target_titles_one_level_above",
+  ],
+};
+
+const MATCH_BATCH_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    results: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          job_index: { type: "INTEGER" },
+          score: { type: "INTEGER" },
+          matched_skills: { type: "ARRAY", items: { type: "STRING" } },
+          missing_skills: { type: "ARRAY", items: { type: "STRING" } },
+          resume_edits_to_reach_90: { type: "ARRAY", items: { type: "STRING" } },
+          level: { type: "STRING", enum: ["same", "above"] },
+        },
+        required: [
+          "job_index",
+          "score",
+          "matched_skills",
+          "missing_skills",
+          "resume_edits_to_reach_90",
+          "level",
+        ],
+      },
+    },
+  },
+  required: ["results"],
+};
+
+const SENIORITY_RANK: Record<string, number> = {
+  intern: 0,
+  junior: 1,
+  mid: 2,
+  senior: 3,
+  staff: 4,
+  lead: 4,
+  principal: 5,
+  manager: 5,
+  director: 6,
+  executive: 7,
+};
+
+interface JobItem {
+  id?: string;
+  hash?: string;
+  source: string;
+  company: string;
+  title: string;
+  location: string;
+  url: string;
+  description: string;
+  posted_at: string | null;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+  });
+}
+
+function normalizeText(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+function stripHtml(raw: string): string {
+  return normalizeText(
+    raw
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/<[^>]+>/g, " ")
+  );
+}
+
+async function digestHex(algo: "SHA-1" | "SHA-256", input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const buf = await crypto.subtle.digest(algo, bytes);
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function sanitizePostedAt(val: unknown): string | null {
+  if (typeof val !== "string" || !val.trim()) return null;
+  const parsed = Date.parse(val);
+  return Number.isNaN(parsed) ? null : val.trim();
+}
+
+async function callGemini(prompt: string, schema: unknown): Promise<Record<string, unknown>> {
+  const apiKey = Deno.env.get("GEMINI_API_KEY") ?? "";
+  if (!apiKey) throw new Error("GEMINI_API_KEY secret is not configured in Supabase Edge Functions.");
+
+  const primary = Deno.env.get("GEMINI_MODEL") || "gemini-3.5-flash-lite";
+  const fallback = Deno.env.get("GEMINI_FALLBACK_MODEL") || "gemini-3.5-flash";
+  const models = fallback && fallback !== primary ? [primary, fallback] : [primary];
+
+  const payload = JSON.stringify({
+    contents: [{ role: "user", parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: 0.1,
+      responseMimeType: "application/json",
+      responseSchema: schema,
+    },
+  });
+
+  let lastStatus = 500;
+  let lastBody = "";
+  for (const model of models) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          body: payload,
+        }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        return JSON.parse(rawText);
+      }
+      lastStatus = res.status;
+      lastBody = await res.text();
+      if (res.status !== 429 && res.status !== 503) {
+        throw new Error(`Gemini HTTP ${res.status}: ${lastBody.slice(0, 300)}`);
+      }
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+  throw new Error(`Gemini HTTP ${lastStatus}: ${lastBody.slice(0, 300)}`);
+}
+
+async function sbRest(
+  supabaseUrl: string,
+  serviceKey: string,
+  path: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  return fetch(`${supabaseUrl}/rest/v1/${path}`, {
+    ...init,
+    headers: {
+      apikey: serviceKey,
+      Authorization: `Bearer ${serviceKey}`,
+      "Content-Type": "application/json",
+      ...(init.headers ?? {}),
+    },
+  });
+}
+
+async function parseResumeForUser(
+  supabaseUrl: string,
+  serviceKey: string,
+  userId: string
+): Promise<{ profile: Record<string, unknown>; cached: boolean }> {
+  const res = await sbRest(
+    supabaseUrl,
+    serviceKey,
+    `resumes?user_id=eq.${userId}&select=id,raw_text,profile_json&order=updated_at.desc&limit=1`
+  );
+  const rows = await res.json();
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new Error("No resume found. Upload or paste your resume first.");
+  }
+  const row = rows[0];
+  const normalized = normalizeText(String(row.raw_text ?? ""));
+  if (!normalized) throw new Error("Resume text is empty.");
+
+  const textHash = await digestHex("SHA-256", normalized);
+  if (row.profile_json && row.profile_json._source_hash === textHash) {
+    return { profile: row.profile_json, cached: true };
+  }
+
+  const prompt =
+    "Extract a structured candidate profile from the resume text below. " +
+    "Focus carefully on seniority, years, skills, work_experience (title, company, duration_years, dates, highlights), " +
+    "education (degree, field, institution, year), titles, domains, and target_titles_one_level_above.\n\nResume text:\n" +
+    normalized;
+
+  const parsed = await callGemini(prompt, RESUME_SCHEMA);
+  const profile = { ...parsed, _source_hash: textHash };
+
+  await sbRest(supabaseUrl, serviceKey, `resumes?id=eq.${row.id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ raw_text: normalized, profile_json: profile }),
+  });
+
+  return { profile, cached: false };
+}
+
+function detectAts(careersUrl: string): { type: string; slug: string; host?: string } | null {
+  const url = careersUrl.trim();
+  const ghQuery = url.match(/greenhouse\.io.*[?&]for=([A-Za-z0-9_-]+)/i);
+  if (ghQuery) return { type: "greenhouse", slug: ghQuery[1] };
+
+  const ghPath = url.match(/(?:boards|job-boards(?:\.eu)?)\.greenhouse\.io\/(?:v1\/boards\/)?([A-Za-z0-9_-]+)/i);
+  if (ghPath && ghPath[1].toLowerCase() !== "embed") return { type: "greenhouse", slug: ghPath[1] };
+
+  const lever = url.match(/jobs(?:\.eu)?\.lever\.co\/([A-Za-z0-9_.-]+)/i);
+  if (lever) {
+    return {
+      type: "lever",
+      slug: lever[1],
+      host: url.toLowerCase().includes(".eu.lever.co") ? "api.eu.lever.co" : "api.lever.co",
+    };
+  }
+
+  const ashby = url.match(/jobs\.ashbyhq\.com\/([A-Za-z0-9_.-]+)/i);
+  if (ashby) return { type: "ashby", slug: ashby[1] };
+
+  const workable = url.match(/apply\.workable\.com\/([A-Za-z0-9_-]+)/i);
+  if (workable) return { type: "workable", slug: workable[1] };
+
+  return null;
+}
+
+async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<JobItem[] | null> {
+  const ats = detectAts(careersUrl);
+  if (!ats) return null;
+
+  if (ats.type === "greenhouse") {
+    const r = await fetch(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(ats.slug)}/jobs?content=true`);
+    if (!r.ok) return [];
+    const data = await r.json();
+    return (data.jobs ?? []).map((j: Record<string, unknown>) => ({
+      source: "greenhouse",
+      company: companyName,
+      title: String(j.title ?? ""),
+      location: String((j.location as Record<string, unknown> | undefined)?.name ?? ""),
+      url: String(j.absolute_url ?? ""),
+      description: stripHtml(String(j.content ?? "")),
+      posted_at: sanitizePostedAt(j.first_published ?? j.updated_at),
+    }));
+  }
+
+  if (ats.type === "lever") {
+    const r = await fetch(`https://${ats.host}/v0/postings/${encodeURIComponent(ats.slug)}?mode=json`);
+    if (!r.ok) return [];
+    const list = await r.json();
+    return (Array.isArray(list) ? list : []).map((j: Record<string, unknown>) => ({
+      source: "lever",
+      company: companyName,
+      title: String(j.text ?? ""),
+      location: String((j.categories as Record<string, unknown> | undefined)?.location ?? j.workplaceType ?? ""),
+      url: String(j.hostedUrl ?? j.applyUrl ?? ""),
+      description: normalizeText(String(j.descriptionPlain ?? stripHtml(String(j.description ?? "")))),
+      posted_at: typeof j.createdAt === "number" ? new Date(j.createdAt).toISOString() : null,
+    }));
+  }
+
+  if (ats.type === "ashby") {
+    const r = await fetch(`https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(ats.slug)}`);
+    if (!r.ok) return [];
+    const data = await r.json();
+    return (data.jobs ?? [])
+      .filter((j: Record<string, unknown>) => j.isListed !== false)
+      .map((j: Record<string, unknown>) => ({
+        source: "ashby",
+        company: companyName,
+        title: String(j.title ?? ""),
+        location: String(j.location ?? j.locationName ?? (j.isRemote ? "Remote" : "")),
+        url: String(j.jobUrl ?? j.applyUrl ?? ""),
+        description: normalizeText(String(j.descriptionPlain ?? stripHtml(String(j.descriptionHtml ?? "")))),
+        posted_at: sanitizePostedAt(j.publishedAt),
+      }));
+  }
+
+  if (ats.type === "workable") {
+    const r = await fetch(`https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(ats.slug)}?details=true`);
+    if (!r.ok) return [];
+    const data = await r.json();
+    return (data.jobs ?? []).map((j: Record<string, unknown>) => ({
+      source: "workable",
+      company: companyName,
+      title: String(j.title ?? ""),
+      location: [j.city, j.state, j.country].filter(Boolean).join(", ") || (j.telecommuting ? "Remote" : ""),
+      url: String(j.url ?? j.shortlink ?? ""),
+      description: stripHtml(String(j.description ?? "")),
+      posted_at: sanitizePostedAt(j.published_on),
+    }));
+  }
+
+  return null;
+}
+
+function tokenize(text: string): Set<string> {
+  const matches = text.toLowerCase().match(/[a-z0-9+#.]{2,}/g) ?? [];
+  return new Set(matches);
+}
+
+function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array<{ job: JobItem; hash: string; score: number; level: string }> {
+  const skills = ((profile.skills as string[]) ?? []).map((s) => s.toLowerCase().trim()).filter(Boolean);
+  const sameTitles = ((profile.titles as string[]) ?? []).map((t) => t.toLowerCase());
+  const aboveTitles = ((profile.target_titles_one_level_above as string[]) ?? []).map((t) => t.toLowerCase());
+  const userRank = SENIORITY_RANK[String(profile.seniority ?? "").toLowerCase()] ?? 2;
+
+  const scored = jobs.map((job) => {
+    const title = job.title.toLowerCase();
+    const hay = `${title}\n${job.description}`.toLowerCase();
+    const hayTokens = tokenize(hay);
+    const skillHits = skills.filter((sk) => hay.includes(sk)).length;
+    const skillScore = skills.length ? skillHits / skills.length : 0;
+
+    const titleTokens = tokenize(title);
+    const sim = (targets: string[]) =>
+      targets.reduce((best, t) => {
+        const tToks = tokenize(t);
+        let inter = 0;
+        tToks.forEach((tok) => {
+          if (titleTokens.has(tok)) inter++;
+        });
+        const jacc = inter / Math.max(1, titleTokens.size + tToks.size - inter);
+        return Math.max(best, jacc);
+      }, 0);
+
+    const sameSim = sim(sameTitles);
+    const aboveSim = sim(aboveTitles);
+    const titleSim = Math.max(sameSim, aboveSim);
+    let level = aboveSim > sameSim && aboveSim >= 0.35 ? "above" : "same";
+    let penalty = 0;
+    for (const [label, rank] of Object.entries(SENIORITY_RANK)) {
+      if (new RegExp(`\\b${label}\\b`, "i").test(title)) {
+        if (rank - userRank === 1) level = "above";
+        else if (Math.abs(rank - userRank) >= 2) penalty = 0.2;
+        break;
+      }
+    }
+
+    const remoteBonus = job.location.toLowerCase().includes("remote") ? 0.05 : 0;
+    const localScore = 0.55 * skillScore + 0.4 * titleSim + remoteBonus - penalty;
+    return { job, hash: job.hash ?? "", score: localScore, level };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const positive = scored.filter((s) => s.score > 0);
+  if (positive.length === 0) return [];
+  const keepCount = Math.max(1, Math.ceil(scored.length * 0.3));
+  return positive.slice(0, keepCount);
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { headers: CORS_HEADERS });
+  }
+
+  try {
+    const supabaseUrl = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/$/, "");
+    const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    const authHeader = req.headers.get("Authorization") ?? "";
+    if (!authHeader.startsWith("Bearer ")) {
+      return jsonResponse({ error: "Missing Authorization header." }, 401);
+    }
+
+    // Verify caller identity via Supabase Auth using their JWT.
+    const userRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      headers: { apikey: anonKey, Authorization: authHeader },
+    });
+    if (!userRes.ok) return jsonResponse({ error: "Unauthorized." }, 401);
+    const user = await userRes.json();
+    const userId = String(user.id ?? "");
+    if (!userId) return jsonResponse({ error: "Invalid user." }, 401);
+
+    const body = await req.json().catch(() => ({}));
+    const action = String(body.action ?? "scan_now");
+
+    if (action === "parse_resume") {
+      const out = await parseResumeForUser(supabaseUrl, serviceKey, userId);
+      return jsonResponse(out);
+    }
+
+    if (action !== "scan_now") {
+      return jsonResponse({ error: `Unsupported action: ${action}` }, 400);
+    }
+
+    const { profile } = await parseResumeForUser(supabaseUrl, serviceKey, userId);
+
+    const [compRes, setRes, chRes] = await Promise.all([
+      sbRest(supabaseUrl, serviceKey, `companies?user_id=eq.${userId}&select=name,careers_url`),
+      sbRest(supabaseUrl, serviceKey, `settings?user_id=eq.${userId}&select=min_score&limit=1`),
+      sbRest(supabaseUrl, serviceKey, `channels?user_id=eq.${userId}&select=id`),
+    ]);
+    const companies = (await compRes.json()) as Array<{ name: string; careers_url: string }>;
+    const settingsRows = (await setRes.json()) as Array<{ min_score: number }>;
+    const channels = (await chRes.json()) as Array<{ id: string }>;
+    const minScore = Number(settingsRows?.[0]?.min_score ?? 80);
+
+    const fetchedJobs: JobItem[] = [];
+    let nonAtsSkipped = 0;
+
+    for (const c of companies) {
+      const atsJobs = await fetchAtsJobs(c.name, c.careers_url);
+      if (atsJobs === null) {
+        nonAtsSkipped++;
+      } else {
+        fetchedJobs.push(...atsJobs);
+      }
+    }
+
+    // Also include recent (last 7 days) shared jobs from public.jobs matching user's non-ATS company names or telegram.
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const sharedRes = await sbRest(
+      supabaseUrl,
+      serviceKey,
+      `jobs?fetched_at=gte.${encodeURIComponent(sevenDaysAgo)}&select=id,hash,source,company,title,location,url,description,posted_at&limit=300`
+    );
+    const sharedJobs = (await sharedRes.json()) as JobItem[];
+    const companyNames = new Set(companies.map((c) => c.name.toLowerCase().trim()));
+    const hasTg = channels.length > 0;
+    for (const sj of sharedJobs) {
+      if (
+        companyNames.has(sj.company.toLowerCase().trim()) ||
+        (hasTg && sj.source === "telegram")
+      ) {
+        fetchedJobs.push(sj);
+      }
+    }
+
+    // Deduplicate by sha1(company + title + url).
+    const deduped: JobItem[] = [];
+    const seenHash = new Set<string>();
+    for (const job of fetchedJobs) {
+      if (!job.title || !job.url) continue;
+      const h = job.hash || (await digestHex("SHA-1", `${job.company}${job.title}${job.url}`));
+      if (seenHash.has(h)) continue;
+      seenHash.add(h);
+      deduped.push({ ...job, hash: h });
+    }
+
+    const survivors = prefilterJobs(deduped, profile);
+    if (survivors.length === 0) {
+      return jsonResponse({ jobs_scanned: deduped.length, matches_saved: 0, non_ats_skipped: nonAtsSkipped });
+    }
+
+    const jobRows = survivors.map((s) => ({
+      hash: s.hash,
+      source: s.job.source,
+      company: s.job.company,
+      title: s.job.title,
+      location: s.job.location || "",
+      url: s.job.url,
+      description: s.job.description || "",
+      posted_at: sanitizePostedAt(s.job.posted_at),
+    }));
+    const upsertJobsRes = await sbRest(supabaseUrl, serviceKey, "jobs?on_conflict=hash", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+      body: JSON.stringify(jobRows),
+    });
+    const savedJobs = (await upsertJobsRes.json()) as Array<{ id: string; hash: string }>;
+    const hashToId = new Map(savedJobs.map((r) => [r.hash, r.id]));
+
+    const jobIds = Array.from(hashToId.values());
+    const existingRes = await sbRest(
+      supabaseUrl,
+      serviceKey,
+      `matches?user_id=eq.${userId}&job_id=in.(${jobIds.join(",")})&select=job_id`
+    );
+    const existingRows = (await existingRes.json()) as Array<{ job_id: string }>;
+    const alreadyScored = new Set(existingRows.map((r) => r.job_id));
+
+    const toScore = survivors.filter((s) => {
+      const jid = hashToId.get(s.hash);
+      return jid && !alreadyScored.has(jid);
+    });
+
+    const matchesToUpsert: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < toScore.length; i += 20) {
+      const chunk = toScore.slice(i, i + 20);
+      const prompt =
+        "Score each job 0-100 against the candidate profile. Set level='above' if one seniority level above, else 'same'.\n\n" +
+        `Candidate profile:\n${JSON.stringify({
+          seniority: profile.seniority,
+          years: profile.years,
+          skills: profile.skills,
+          titles: profile.titles,
+          domains: profile.domains,
+          education: profile.education,
+          target_titles_one_level_above: profile.target_titles_one_level_above,
+          work_experience: profile.work_experience,
+        })}\n\nJobs:\n` +
+        JSON.stringify(
+          chunk.map((item, idx) => ({
+            job_index: idx,
+            company: item.job.company,
+            title: item.job.title,
+            location: item.job.location,
+            tentative_level: item.level,
+            description: item.job.description.slice(0, 1800),
+          }))
+        );
+
+      const scored = await callGemini(prompt, MATCH_BATCH_SCHEMA);
+      for (const r of (scored.results as Array<Record<string, unknown>>) ?? []) {
+        const idx = Number(r.job_index);
+        if (Number.isNaN(idx) || idx < 0 || idx >= chunk.length) continue;
+        const score = Math.max(0, Math.min(100, Math.round(Number(r.score ?? 0))));
+        if (score < minScore) continue;
+        const item = chunk[idx];
+        const jobId = hashToId.get(item.hash);
+        if (!jobId) continue;
+        matchesToUpsert.push({
+          user_id: userId,
+          job_id: jobId,
+          score,
+          matched_skills: r.matched_skills ?? [],
+          missing_skills: r.missing_skills ?? [],
+          resume_edits: r.resume_edits_to_reach_90 ?? [],
+          level: r.level === "above" || r.level === "same" ? r.level : item.level,
+          notified: false,
+        });
+      }
+    }
+
+    if (matchesToUpsert.length > 0) {
+      await sbRest(supabaseUrl, serviceKey, "matches?on_conflict=user_id,job_id", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify(matchesToUpsert),
+      });
+    }
+
+    return jsonResponse({
+      jobs_scanned: deduped.length,
+      matches_saved: matchesToUpsert.length,
+      non_ats_skipped: nonAtsSkipped,
+    });
+  } catch (err) {
+    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});

@@ -22,12 +22,16 @@ class _FakeRunStore:
         self.tables = tables
         self.runs: list[dict] = []
         self.cursor_updates: list[tuple[str, int]] = []
+        self.deleted: list[tuple[str, str, str]] = []
 
     def fetch_table(self, table: str, select: str) -> list[dict]:
         return self.tables.get(table, [])
 
     def update_channel_cursor(self, channel_id: str, last_message_id: int) -> None:
         self.cursor_updates.append((channel_id, last_message_id))
+
+    def delete_older_than(self, table: str, column: str, cutoff_iso: str) -> None:
+        self.deleted.append((table, column, cutoff_iso))
 
     def log_run(
         self,
@@ -224,6 +228,24 @@ class TestRunScan(unittest.TestCase):
             "TG_SESSION",
         ):
             self.assertNotIn(forbidden, yml)
+
+    def test_prune_expired_records_enforces_seven_day_retention(self) -> None:
+        from datetime import datetime, timezone
+
+        store = _FakeRunStore({})
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        run_scan.prune_expired_records(store, retention_days=7, now_utc=now)
+        self.assertEqual(
+            store.deleted,
+            [
+                ("matches", "created_at", "2026-12-09T12:00:00Z"),
+                ("jobs", "fetched_at", "2026-12-09T12:00:00Z"),
+            ],
+        )
+
+    def test_scan_workflow_runs_every_15_minutes(self) -> None:
+        yml = (ROOT / ".github" / "workflows" / "scan.yml").read_text(encoding="utf-8")
+        self.assertIn("*/15 * * * *", yml)
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@ name: Job Monitor Scan & Digest
 
 on:
   schedule:
-    # Scans and stores valid jobs (80+) every 4 hours without emailing.
-    - cron: "0 */4 * * *"
+    # Scans every 15 minutes (hash cache + 7-day TTL prevent duplicate Gemini calls).
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       mode:

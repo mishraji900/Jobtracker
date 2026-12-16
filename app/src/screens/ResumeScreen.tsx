@@ -98,6 +98,7 @@ export function ResumeScreen({ userId }: { userId: string }) {
     setStatus(null);
 
     try {
+      let savedRow: ResumeRow;
       if (resume) {
         const changed = trimmed !== resume.raw_text.trim();
         const { data, error: updateErr } = await supabase
@@ -110,7 +111,8 @@ export function ResumeScreen({ userId }: { userId: string }) {
           .select("*")
           .single();
         if (updateErr) throw updateErr;
-        setResume(data as ResumeRow);
+        savedRow = data as ResumeRow;
+        setResume(savedRow);
       } else {
         const { data, error: insertErr } = await supabase
           .from("resumes")
@@ -118,9 +120,22 @@ export function ResumeScreen({ userId }: { userId: string }) {
           .select("*")
           .single();
         if (insertErr) throw insertErr;
-        setResume(data as ResumeRow);
+        savedRow = data as ResumeRow;
+        setResume(savedRow);
       }
-      setStatus("Saved. The next worker run will parse/refresh your structured Gemini profile if text changed.");
+
+      setStatus("Saved. Parsing profile with Gemini...");
+      const { data: fnData, error: fnErr } = await supabase.functions.invoke("scan-user", {
+        body: { action: "parse_resume" },
+      });
+      if (!fnErr && fnData?.profile) {
+        setResume({ ...savedRow, profile_json: fnData.profile });
+        setStatus("Saved and parsed your Gemini profile.");
+      } else {
+        setStatus(
+          "Saved. Your profile will parse on the next scheduled scan (deploy Edge Function 'scan-user' for instant parsing)."
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save resume.");
     } finally {

@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib import error as urllib_error
 from urllib import parse as urllib_parse
@@ -75,6 +76,7 @@ _STOP_WORDS = {
 }
 _MAX_JOB_DESC_CHARS = 1800
 DEFAULT_MIN_SCORE = 80
+DEFAULT_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -263,10 +265,11 @@ def prefilter_jobs(
 
 
 class ScoreCache:
-    """Local JSON cache keyed by (resume_hash, job_hash) so scored jobs are never re-scored."""
+    """Local JSON cache keyed by (resume_hash, job_hash) with a 7-day TTL."""
 
-    def __init__(self, cache_path: Path) -> None:
+    def __init__(self, cache_path: Path, ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS) -> None:
         self.cache_path = cache_path
+        self.ttl_seconds = ttl_seconds
         self._data: dict[str, dict[str, Any]] = self._load()
 
     def _load(self) -> dict[str, dict[str, Any]]:
@@ -280,13 +283,36 @@ class ScoreCache:
             pass
         return {}
 
-    def get(self, resume_hash: str, job_hash: str) -> dict[str, Any] | None:
-        return self._data.get(f"{resume_hash}:{job_hash}")
+    def get(self, resume_hash: str, job_hash: str, now_ts: float | None = None) -> dict[str, Any] | None:
+        entry = self._data.get(f"{resume_hash}:{job_hash}")
+        if not entry:
+            return None
+        current_ts = time.time() if now_ts is None else now_ts
+        if "result" in entry and isinstance(entry["result"], dict):
+            ts = float(entry.get("ts") or 0)
+            if current_ts - ts > self.ttl_seconds:
+                return None
+            return entry["result"]
+        return entry
 
-    def set(self, resume_hash: str, job_hash: str, result: dict[str, Any]) -> None:
-        self._data[f"{resume_hash}:{job_hash}"] = result
+    def set(self, resume_hash: str, job_hash: str, result: dict[str, Any], now_ts: float | None = None) -> None:
+        current_ts = time.time() if now_ts is None else now_ts
+        self._data[f"{resume_hash}:{job_hash}"] = {"ts": current_ts, "result": result}
+
+    def prune(self, now_ts: float | None = None) -> int:
+        """Remove expired cache entries older than ttl_seconds; return removed count."""
+        current_ts = time.time() if now_ts is None else now_ts
+        expired = [
+            key
+            for key, entry in self._data.items()
+            if "result" in entry and (current_ts - float(entry.get("ts") or 0) > self.ttl_seconds)
+        ]
+        for key in expired:
+            del self._data[key]
+        return len(expired)
 
     def save(self) -> None:
+        self.prune()
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         self.cache_path.write_text(json.dumps(self._data), encoding="utf-8")
 
