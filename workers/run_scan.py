@@ -112,6 +112,11 @@ def run_scan_cycle(
         cfg.supabase_service_key,
         http_opener=http_opener,
     )
+    if run_store is None and os.environ.get("TELEGRAM_BOT_TOKEN", "").strip():
+        try:
+            notify.sync_telegram_bot_links(http_opener=http_opener)
+        except Exception:
+            pass
     budget = DailyBudget(cfg.gemini_daily_budget, cfg.budget_file)
 
     resumes_rows = store.fetch_table("resumes", "id,user_id,raw_text,profile_json,updated_at")
