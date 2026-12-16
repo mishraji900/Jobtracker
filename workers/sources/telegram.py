@@ -189,6 +189,56 @@ def _build_batch_prompt(items: list[dict[str, Any]]) -> str:
     )
 
 
+def _public_web_collect(
+    handles: list[str],
+    last_ids: Mapping[str, int],
+    max_per_channel: int,
+    config: Mapping[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """Fallback collector reading public https://t.me/s/<handle> channel web previews."""
+    collected: dict[str, list[dict[str, Any]]] = {}
+    for handle in handles:
+        if handle.lstrip("-").isdigit():
+            # Numeric private channel IDs cannot be read from public t.me/s/ web previews.
+            collected[handle] = []
+            continue
+        url = f"https://t.me/s/{handle}"
+        try:
+            html = fetch_text_url(url, config=config, check_robots=False)
+        except Exception:
+            collected[handle] = []
+            continue
+
+        min_id = int(last_ids.get(handle, 0))
+        msgs: list[dict[str, Any]] = []
+        for chunk in html.split('data-post="')[1:]:
+            post_match = re.match(r'[^"/]+/(\d+)"', chunk)
+            if not post_match:
+                continue
+            msg_id = int(post_match.group(1))
+            if msg_id <= min_id:
+                continue
+            text_match = re.search(r"tgme_widget_message_text[^>]*>(.*?)</div>", chunk, re.S | re.I)
+            if not text_match:
+                continue
+            body_html = text_match.group(1)
+            links = [
+                href
+                for href in re.findall(r'href=["\'](https?://[^"\']+)["\']', body_html, re.I)
+                if not re.match(r"^https?://(?:t\.me|telegram\.me)/", href, re.I)
+            ]
+            plain = html_to_text(re.sub(r"<br\s*/?>", "\n", body_html, flags=re.I))
+            if not plain:
+                continue
+            if links:
+                plain = f"{plain}\nLinks: {' '.join(dict.fromkeys(links))}"
+            time_match = re.search(r'<time[^>]*datetime=["\']([^"\']+)["\']', chunk, re.I)
+            msgs.append({"id": msg_id, "text": plain, "date": time_match.group(1) if time_match else None})
+
+        collected[handle] = msgs[-max_per_channel:]
+    return collected
+
+
 def fetch(config: Mapping[str, Any]) -> list[Job]:
     """Fetch new Telegram channel messages since last run and extract Jobs in one Gemini call."""
     load_dotenv()
@@ -210,11 +260,14 @@ def fetch(config: Mapping[str, Any]) -> list[Job]:
         api_id = int(config.get("api_id") or os.environ.get("TG_API_ID") or 0)
         api_hash = str(config.get("api_hash") or os.environ.get("TG_API_HASH") or "").strip()
         session = str(config.get("session") or os.environ.get("TG_SESSION") or "").strip()
-        if not api_id or not api_hash or not session:
-            raise ValueError("TG_API_ID, TG_API_HASH, and TG_SESSION are required.")
-        per_channel = asyncio.run(
-            _telethon_collect(handles, last_ids, max_per_channel, api_id, api_hash, session)
-        )
+        if api_id and api_hash and session:
+            per_channel = asyncio.run(
+                _telethon_collect(handles, last_ids, max_per_channel, api_id, api_hash, session)
+            )
+        elif any(not h.lstrip("-").isdigit() for h in handles):
+            per_channel = _public_web_collect(handles, last_ids, max_per_channel, config)
+        else:
+            raise ValueError("TG_API_ID, TG_API_HASH, and TG_SESSION are required for private channels.")
 
     batch_items: list[dict[str, Any]] = []
     max_seen_ids = dict(last_ids)

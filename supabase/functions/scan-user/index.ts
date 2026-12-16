@@ -814,9 +814,19 @@ function prefilterJobs(jobs: JobItem[], profile: Record<string, unknown>): Array
   scored.sort((a, b) => b.score - a.score);
   const positive = scored.filter((s) => s.score > 0 && s.matched);
   if (positive.length === 0) return [];
-  // Keep up to top 30% capped at 20 per instant click so Edge Function finishes quickly.
+  // Keep up to 20 total, reserving up to 6 slots for Telegram jobs so channels aren't starved.
   const keepCount = Math.min(20, Math.max(1, Math.ceil(scored.length * 0.3)));
-  return positive.slice(0, keepCount);
+  const tgTop = positive.filter((s) => s.job.source === "telegram").slice(0, 6);
+  const picked = new Set(tgTop);
+  const out = [...tgTop];
+  for (const s of positive) {
+    if (out.length >= keepCount) break;
+    if (picked.has(s)) continue;
+    picked.add(s);
+    out.push(s);
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out;
 }
 
 Deno.serve(async (req) => {
@@ -1090,13 +1100,20 @@ Deno.serve(async (req) => {
     }
     const alreadyScored = new Set(existingRows.map((r) => r.job_id));
 
-    // Score at most 6 unscored finalists per click so Gemini returns reliably in ~5s.
-    const toScore = survivors
-      .filter((s) => {
-        const jid = hashToId.get(s.hash);
-        return jid && !alreadyScored.has(jid);
-      })
-      .slice(0, 6);
+    // Score at most 6 unscored finalists per click (balanced across Telegram and companies).
+    const unscored = survivors.filter((s) => {
+      const jid = hashToId.get(s.hash);
+      return jid && !alreadyScored.has(jid);
+    });
+    const unscoredTg = unscored.filter((s) => s.job.source === "telegram").slice(0, 3);
+    const pickedScore = new Set(unscoredTg);
+    const toScore = [...unscoredTg];
+    for (const s of unscored) {
+      if (toScore.length >= 6) break;
+      if (pickedScore.has(s)) continue;
+      pickedScore.add(s);
+      toScore.push(s);
+    }
 
     const matchesToUpsert: Array<Record<string, unknown>> = [];
     const matchPreviews: Array<{ jobId: string; company: string; title: string; score: number; level: string; url: string }> = [];

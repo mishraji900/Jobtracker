@@ -221,11 +221,11 @@ def run_scan_cycle(
     default_tg_session = os.environ.get("TG_SESSION", "").strip()
     for user_id, ch_rows in tg_rows_by_user.items():
         user_session = tg_session_by_user.get(user_id) or default_tg_session
-        if not user_session:
+        handles = [str(r["handle"]) for r in ch_rows]
+        if not user_session and all(normalize_channel_handle(h).lstrip("-").isdigit() for h in handles):
             continue
         started_at = _utc_iso()
         calls_before = _budget_calls_used(budget)
-        handles = [str(r["handle"]) for r in ch_rows]
         cursor_map: dict[str, int] = {}
         for row in ch_rows:
             norm = normalize_channel_handle(str(row["handle"]))

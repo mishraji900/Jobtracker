@@ -278,6 +278,71 @@ class TestTelegramSource(unittest.TestCase):
             self.assertEqual(len(jobs), 1)
             self.assertEqual(jobs[0]["url"], "https://www.linkedin.com/jobs/view/12345/")
 
+    def test_public_web_fallback_runs_without_telethon_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tme_html = (
+                b'<div class="tgme_widget_message" data-post="CS_Algo/200">'
+                b'<div class="tgme_widget_message_text"><b>Acme</b><br/><b>Data Analyst</b><br/>'
+                b'<a href="https://acme.example/jobs/1">Apply</a></div>'
+                b'<time datetime="2026-12-16T10:00:00Z"></time></div>'
+            )
+            gemini_reply = json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "jobs": [
+                                                    {
+                                                        "message_index": 0,
+                                                        "is_job": True,
+                                                        "company": "Acme",
+                                                        "title": "Data Analyst",
+                                                        "location": "Remote",
+                                                        "url": "https://acme.example/jobs/1",
+                                                        "description": "SQL Python",
+                                                        "posted_at": "2026-12-16T10:00:00Z",
+                                                    }
+                                                ]
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+            def fake_opener(req):
+                if "t.me/s/CS_Algo" in req.full_url:
+                    return _FakeHTTPResponse(tme_html)
+                if "acme.example" in req.full_url:
+                    if req.full_url.endswith("/robots.txt"):
+                        return _FakeHTTPResponse(b"User-agent: *\nAllow: /\n")
+                    return _FakeHTTPResponse(b"<html><body>Data Analyst Python SQL</body></html>")
+                return _FakeHTTPResponse(gemini_reply)
+
+            cursor_map = {"CS_Algo": 100}
+            jobs = telegram.fetch(
+                {
+                    "channels": ["@CS_Algo"],
+                    "last_message_ids": cursor_map,
+                    "delay_seconds": 0,
+                    "http_opener": fake_opener,
+                    "gemini_config": ResumeConfig(
+                        gemini_api_key="k",
+                        budget_file=Path(tmp) / "budget.json",
+                    ),
+                }
+            )
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0]["company"], "Acme")
+            self.assertEqual(cursor_map["CS_Algo"], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

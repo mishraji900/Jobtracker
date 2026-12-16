@@ -76,7 +76,12 @@ def _render_with_playwright(url: str, user_agent: str) -> tuple[str, list[tuple[
         browser = _launch_chromium(p)
         try:
             page = browser.new_page(user_agent=user_agent)
-            page.goto(url, wait_until="networkidle", timeout=30000)
+            # Use domcontentloaded so analytics/beacons never hang indefinitely on networkidle.
+            page.goto(url, wait_until="domcontentloaded", timeout=35000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=6000)
+            except Exception:
+                page.wait_for_timeout(2500)
             visible_text = page.inner_text("body")
             raw_links = page.eval_on_selector_all(
                 "a[href]",
