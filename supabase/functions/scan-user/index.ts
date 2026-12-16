@@ -509,7 +509,7 @@ function parseTelegramPublicHtml(html: string, channelUsername: string): JobItem
     const bodyHtml = textMatch[1];
     const bolds = Array.from(bodyHtml.matchAll(/<b[^>]*>([\s\S]*?)<\/b>/gi))
       .map((b) => normalizeText(b[1].replace(/<[^>]+>/g, " ")))
-      .filter((t) => t.length > 1 && !/^(?:salary|location|mode|level|stipend|apply|link|experience):?$/i.test(t));
+      .filter((t) => /[a-z0-9]/i.test(t) && t.length > 1 && !/^(?:salary|location|mode|level|stipend|apply|link|experience):?$/i.test(t));
 
     const extLinks = Array.from(bodyHtml.matchAll(/<a\b[^>]*href=["'](https?:\/\/[^"']+)["']/gi))
       .map((a) => a[1].trim())

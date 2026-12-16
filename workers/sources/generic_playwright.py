@@ -85,7 +85,11 @@ def _render_with_playwright(url: str, user_agent: str) -> tuple[str, list[tuple[
             visible_text = page.inner_text("body")
             raw_links = page.eval_on_selector_all(
                 "a[href]",
-                f"els => els.slice(0, {_MAX_LINKS}).map(e => [e.innerText.trim(), e.getAttribute('href') || ''])",
+                f"""els => {{
+                    const contentLinks = els.filter(e => !e.closest('header, nav, footer'));
+                    const pool = contentLinks.length >= 3 ? contentLinks : els;
+                    return pool.slice(0, {_MAX_LINKS}).map(e => [e.innerText.trim(), e.getAttribute('href') || '']);
+                }}""",
             )
             links = [(str(t), str(h)) for t, h in raw_links if h]
             return visible_text, links
