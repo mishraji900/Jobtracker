@@ -180,9 +180,9 @@ async function callGemini(prompt: string, schema: unknown): Promise<Record<strin
   const apiKey = Deno.env.get("GEMINI_API_KEY") ?? "";
   if (!apiKey) throw new Error("GEMINI_API_KEY secret is not configured in Supabase Edge Functions.");
 
-  const primary = Deno.env.get("GEMINI_MODEL") || "gemini-3.5-flash-lite";
-  const fallback = Deno.env.get("GEMINI_FALLBACK_MODEL") || "gemini-3.5-flash";
-  const models = fallback && fallback !== primary ? [primary, fallback] : [primary];
+  const primary = Deno.env.get("GEMINI_MODEL") || "gemini-3.1-flash-lite";
+  const fallback = Deno.env.get("GEMINI_FALLBACK_MODEL") || "gemini-3.5-flash-lite";
+  const models = Array.from(new Set([primary, fallback, "gemini-flash-lite-latest"].filter(Boolean)));
 
   const payload = JSON.stringify({
     contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -197,44 +197,38 @@ async function callGemini(prompt: string, schema: unknown): Promise<Record<strin
   let lastBody = "";
   for (let mIdx = 0; mIdx < models.length; mIdx++) {
     const model = models[mIdx];
-    const maxAttempts = mIdx === 0 ? 2 : 1;
-    const timeoutMs = mIdx === 0 ? 22000 : 12000;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      let res: Response;
-      try {
-        res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-            body: payload,
-            signal: AbortSignal.timeout(timeoutMs),
-          }
-        );
-      } catch (err) {
-        lastStatus = 504;
-        lastBody = err instanceof Error ? err.message : String(err);
-        break;
-      }
-      if (res.ok) {
-        const data = await res.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (!rawText) {
-          throw new Error("Gemini returned an empty response.");
+    const timeoutMs = mIdx === 0 ? 15000 : 12000;
+    let res: Response;
+    try {
+      res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          body: payload,
+          signal: AbortSignal.timeout(timeoutMs),
         }
-        return JSON.parse(rawText);
+      );
+    } catch (err) {
+      lastStatus = 504;
+      lastBody = `${model}: ${err instanceof Error ? err.message : String(err)}`;
+      continue;
+    }
+    if (res.ok) {
+      const data = await res.json();
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawText) {
+        throw new Error(`Gemini (${model}) returned an empty response.`);
       }
-      lastStatus = res.status;
-      lastBody = await res.text();
-      if (res.status !== 429 && res.status !== 503) {
-        throw new Error(`Gemini HTTP ${res.status}: ${lastBody.slice(0, 300)}`);
-      }
-      if (attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 1000));
-      }
+      return JSON.parse(rawText);
+    }
+    lastStatus = res.status;
+    lastBody = `${model}: ${(await res.text()).slice(0, 260)}`;
+    if (res.status !== 429 && res.status !== 503 && res.status !== 404) {
+      throw new Error(`Gemini HTTP ${res.status}: ${lastBody}`);
     }
   }
-  throw new Error(`Gemini HTTP ${lastStatus}: ${lastBody.slice(0, 300)}`);
+  throw new Error(`Gemini HTTP ${lastStatus}: ${lastBody}`);
 }
 
 async function sbRest(
@@ -711,18 +705,18 @@ Deno.serve(async (req) => {
     }
     const alreadyScored = new Set(existingRows.map((r) => r.job_id));
 
-    // Score at most 10 unscored finalists per click so Gemini returns reliably in <10s.
+    // Score at most 6 unscored finalists per click so Gemini returns reliably in ~5s.
     const toScore = survivors
       .filter((s) => {
         const jid = hashToId.get(s.hash);
         return jid && !alreadyScored.has(jid);
       })
-      .slice(0, 10);
+      .slice(0, 6);
 
     const matchesToUpsert: Array<Record<string, unknown>> = [];
     const seenMatchJobIds = new Set<string>();
-    for (let i = 0; i < toScore.length; i += 20) {
-      const chunk = toScore.slice(i, i + 20);
+    for (let i = 0; i < toScore.length; i += 6) {
+      const chunk = toScore.slice(i, i + 6);
       const prompt =
         "Score each job 0-100 against the candidate profile. Set level='above' if one seniority level above, else 'same'.\n\n" +
         `Candidate profile:\n${JSON.stringify({
@@ -742,7 +736,7 @@ Deno.serve(async (req) => {
             title: item.job.title,
             location: item.job.location,
             tentative_level: item.level,
-            description: item.job.description.slice(0, 1800),
+            description: item.job.description.slice(0, 900),
           }))
         );
 
