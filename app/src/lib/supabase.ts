@@ -29,3 +29,19 @@ export const supabase = createClient(
   validUrl ? rawUrl : "https://placeholder.supabase.co",
   rawAnonKey || "placeholder-anon-key"
 );
+
+/** Extract the server JSON `error` field from a Supabase Edge Function error response. */
+export async function extractEdgeFunctionError(fnErr: unknown, fallback: string): Promise<string> {
+  if (!fnErr || typeof fnErr !== "object") return fallback;
+  let detail = "message" in fnErr ? String((fnErr as { message?: unknown }).message ?? "") : "";
+  try {
+    const ctx = (fnErr as { context?: Response }).context;
+    if (ctx) {
+      const errJson = await ctx.json();
+      if (errJson?.error) detail = String(errJson.error);
+    }
+  } catch {
+    // Ignore non-JSON error body
+  }
+  return detail || fallback;
+}

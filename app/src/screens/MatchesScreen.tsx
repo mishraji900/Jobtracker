@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { supabase } from "@/lib/supabase";
+import { extractEdgeFunctionError, supabase } from "@/lib/supabase";
 import type { MatchRow } from "@/types";
 
 const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -59,26 +59,20 @@ export function MatchesScreen({ userId }: { userId: string }) {
         body: { action: "scan_now" },
       });
       if (fnErr) {
-        let detail = fnErr.message;
-        try {
-          const ctx = (fnErr as { context?: Response }).context;
-          if (ctx) {
-            const errJson = await ctx.json();
-            if (errJson?.error) detail = String(errJson.error);
-          }
-        } catch {
-          // Ignore non-JSON error body
-        }
-        throw new Error(detail || "Instant scan failed.");
+        throw new Error(await extractEdgeFunctionError(fnErr, "Instant scan failed."));
       }
       if (data?.error) throw new Error(String(data.error));
       await loadMatches();
       const extra =
         data?.non_ats_skipped > 0
-          ? ` (${data.non_ats_skipped} custom/Playwright site(s) sync via the 15-min background runner)`
+          ? ` (${data.non_ats_skipped} custom site(s) sync via the 15-min background runner)`
+          : "";
+      const prefilteredNote =
+        typeof data?.prefiltered_count === "number"
+          ? ` (${data.prefiltered_count} sent to Gemini)`
           : "";
       setScanNotice(
-        `Scanned ${data?.jobs_scanned ?? 0} jobs, added ${data?.matches_saved ?? 0} new matches.${extra}`
+        `Scanned ${data?.jobs_scanned ?? 0} jobs${prefilteredNote}, added ${data?.matches_saved ?? 0} new matches.${extra}`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Instant scan failed.");

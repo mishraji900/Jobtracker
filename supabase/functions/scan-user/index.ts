@@ -297,8 +297,31 @@ function detectAts(careersUrl: string): { type: string; slug: string; host?: str
   return null;
 }
 
+async function probeAts(careersUrl: string): Promise<{ type: string; slug: string; host?: string } | null> {
+  const direct = detectAts(careersUrl);
+  if (direct) return direct;
+  try {
+    const res = await fetch(careersUrl, {
+      headers: { "User-Agent": "JobMonitorBot/1.0 (+https://github.com/mishraji900/Jobtracker)" },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const html = (await res.text()).slice(0, 250000);
+    const embedMatches = html.match(
+      /https?:\/\/(?:(?:boards|job-boards(?:\.eu)?)\.greenhouse\.io|jobs(?:\.eu)?\.lever\.co|jobs\.ashbyhq\.com|apply\.workable\.com)[^\s"'<>]+/gi
+    );
+    for (const candidate of embedMatches ?? []) {
+      const detected = detectAts(candidate);
+      if (detected) return detected;
+    }
+  } catch {
+    // Non-ATS or unreachable careers page falls back to the background Python Playwright runner.
+  }
+  return null;
+}
+
 async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<JobItem[] | null> {
-  const ats = detectAts(careersUrl);
+  const ats = await probeAts(careersUrl);
   if (!ats) return null;
 
   if (ats.type === "greenhouse") {
@@ -472,11 +495,15 @@ Deno.serve(async (req) => {
     let nonAtsSkipped = 0;
 
     for (const c of companies) {
-      const atsJobs = await fetchAtsJobs(c.name, c.careers_url);
-      if (atsJobs === null) {
+      try {
+        const atsJobs = await fetchAtsJobs(c.name, c.careers_url);
+        if (atsJobs === null) {
+          nonAtsSkipped++;
+        } else {
+          fetchedJobs.push(...atsJobs);
+        }
+      } catch {
         nonAtsSkipped++;
-      } else {
-        fetchedJobs.push(...atsJobs);
       }
     }
 
@@ -513,7 +540,12 @@ Deno.serve(async (req) => {
 
     const rawSurvivors = prefilterJobs(deduped, profile);
     if (rawSurvivors.length === 0) {
-      return jsonResponse({ jobs_scanned: deduped.length, matches_saved: 0, non_ats_skipped: nonAtsSkipped });
+      return jsonResponse({
+        jobs_scanned: deduped.length,
+        prefiltered_count: 0,
+        matches_saved: 0,
+        non_ats_skipped: nonAtsSkipped,
+      });
     }
 
     const survivors: typeof rawSurvivors = [];
@@ -549,13 +581,16 @@ Deno.serve(async (req) => {
     const hashToId = new Map(savedJobs.map((r) => [r.hash, r.id]));
 
     const jobIds = Array.from(hashToId.values());
-    const existingRes = await sbRest(
-      supabaseUrl,
-      serviceKey,
-      `matches?user_id=eq.${userId}&job_id=in.(${jobIds.join(",")})&select=job_id`
-    );
-    const existingRaw = await existingRes.json();
-    const existingRows = Array.isArray(existingRaw) ? (existingRaw as Array<{ job_id: string }>) : [];
+    let existingRows: Array<{ job_id: string }> = [];
+    if (jobIds.length > 0) {
+      const existingRes = await sbRest(
+        supabaseUrl,
+        serviceKey,
+        `matches?user_id=eq.${userId}&job_id=in.(${jobIds.join(",")})&select=job_id`
+      );
+      const existingRaw = await existingRes.json();
+      existingRows = Array.isArray(existingRaw) ? (existingRaw as Array<{ job_id: string }>) : [];
+    }
     const alreadyScored = new Set(existingRows.map((r) => r.job_id));
 
     const toScore = survivors.filter((s) => {
@@ -626,6 +661,7 @@ Deno.serve(async (req) => {
 
     return jsonResponse({
       jobs_scanned: deduped.length,
+      prefiltered_count: toScore.length,
       matches_saved: matchesToUpsert.length,
       non_ats_skipped: nonAtsSkipped,
     });

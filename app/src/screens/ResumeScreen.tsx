@@ -6,7 +6,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { supabase } from "@/lib/supabase";
+import { extractEdgeFunctionError, supabase } from "@/lib/supabase";
 import type { ResumeRow } from "@/types";
 
 async function extractDocxText(file: File): Promise<string> {
@@ -128,7 +128,14 @@ export function ResumeScreen({ userId }: { userId: string }) {
       const { data: fnData, error: fnErr } = await supabase.functions.invoke("scan-user", {
         body: { action: "parse_resume" },
       });
-      if (!fnErr && fnData?.profile) {
+      if (fnErr) {
+        const detail = await extractEdgeFunctionError(fnErr, "Resume parsing failed.");
+        setStatus("Saved resume text.");
+        setError(`Saved, but Gemini resume parsing failed: ${detail}`);
+      } else if (fnData?.error) {
+        setStatus("Saved resume text.");
+        setError(`Saved, but Gemini resume parsing failed: ${String(fnData.error)}`);
+      } else if (fnData?.profile) {
         setResume({ ...savedRow, profile_json: fnData.profile });
         setStatus("Saved and parsed your Gemini profile.");
       } else {
