@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { supabase } from "@/lib/supabase";
+import { extractEdgeFunctionError, supabase } from "@/lib/supabase";
 import type { SettingsRow, UserRow } from "@/types";
 
 export function SettingsScreen({ userId }: { userId: string }) {
@@ -14,6 +14,7 @@ export function SettingsScreen({ userId }: { userId: string }) {
   const [telegramChatId, setTelegramChatId] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [checkingBot, setCheckingBot] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,6 +81,31 @@ export function SettingsScreen({ userId }: { userId: string }) {
     }
   }
 
+  async function handleCheckBotConnection() {
+    setCheckingBot(true);
+    setError(null);
+    setStatus(null);
+    try {
+      const { data, error: fnErr } = await supabase.functions.invoke("scan-user", {
+        body: { action: "sync_telegram" },
+      });
+      if (fnErr) throw new Error(await extractEdgeFunctionError(fnErr, "Bot check failed."));
+      if (data?.error) throw new Error(String(data.error));
+      if (!data?.configured) {
+        setError("TELEGRAM_BOT_TOKEN is not set in Supabase Edge Function Secrets yet.");
+      } else if (data?.chat_id) {
+        setTelegramChatId(String(data.chat_id));
+        setStatus(`Telegram bot linked (Chat ID: ${String(data.chat_id)}).`);
+      } else {
+        setError("No /start link found yet. Tap Connect Telegram App, press Start in Telegram, then click Check Bot Connection again.");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to verify Telegram bot connection.");
+    } finally {
+      setCheckingBot(false);
+    }
+  }
+
   if (loading) return <p className="text-sm text-muted-foreground">Loading settings...</p>;
 
   return (
@@ -140,8 +166,17 @@ export function SettingsScreen({ userId }: { userId: string }) {
                 >
                   Connect Telegram App (@{String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME).replace(/^@/, "")})
                 </a>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleCheckBotConnection}
+                  disabled={checkingBot}
+                >
+                  {checkingBot ? "Checking..." : "Check Bot Connection"}
+                </Button>
                 <span className="text-xs text-muted-foreground">
-                  Tap Start in Telegram to link automatically on next run.
+                  Tap Start in Telegram, then click Check Bot Connection.
                 </span>
               </div>
             )}

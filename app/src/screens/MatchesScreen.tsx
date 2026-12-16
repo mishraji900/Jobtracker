@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, ExternalLink, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,13 @@ export function MatchesScreen({ userId }: { userId: string }) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const refreshTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
+    };
+  }, []);
 
   const loadMatches = useCallback(async () => {
     const sevenDaysAgo = new Date(Date.now() - ONE_WEEK_MS).toISOString();
@@ -63,17 +70,30 @@ export function MatchesScreen({ userId }: { userId: string }) {
       }
       if (data?.error) throw new Error(String(data.error));
       await loadMatches();
-      const extra =
-        data?.non_ats_skipped > 0
-          ? ` (${data.non_ats_skipped} custom site(s) sync via the 15-min background runner)`
+      const sitesPart =
+        typeof data?.companies_checked === "number"
+          ? `Checked ${data.companies_checked} site(s) (${data.ats_live_count ?? 0} live, ${data.non_ats_skipped ?? 0} browser-queued)${data.channels_checked > 0 ? ` + ${data.channels_checked} TG channel(s)` : ""}. `
           : "";
       const prefilteredNote =
         typeof data?.prefiltered_count === "number"
           ? ` (${data.prefiltered_count} sent to Gemini)`
           : "";
+      const tgNote =
+        data?.telegram_notified > 0 ? ` Sent ${data.telegram_notified} alert(s) to Telegram.` : "";
+      const runnerNote = data?.background_runner_triggered
+        ? " Full Playwright/Telegram cloud scan started (updates in ~60–90s)."
+        : data?.non_ats_skipped > 0 && !data?.background_runner_configured
+          ? " Custom JS/protected sites need GITHUB_ACTIONS_TOKEN in Supabase Secrets to auto-trigger on Scan Now (otherwise 15-min GitHub schedule)."
+          : "";
       setScanNotice(
-        `Scanned ${data?.jobs_scanned ?? 0} jobs${prefilteredNote}, added ${data?.matches_saved ?? 0} new matches.${extra}`
+        `${sitesPart}Scanned ${data?.jobs_scanned ?? 0} jobs${prefilteredNote}, added ${data?.matches_saved ?? 0} new matches.${tgNote}${runnerNote}`
       );
+      if (data?.background_runner_triggered) {
+        if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = window.setTimeout(() => {
+          loadMatches().catch(() => undefined);
+        }, 75000);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Instant scan failed.");
     } finally {

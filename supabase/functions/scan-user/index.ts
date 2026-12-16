@@ -176,6 +176,78 @@ function sanitizePostedAt(val: unknown): string | null {
   return Number.isNaN(parsed) ? null : val.trim();
 }
 
+async function telegramBotApi(
+  botToken: string,
+  method: string,
+  body?: Record<string, unknown>
+): Promise<Record<string, unknown> | null> {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: body ? "POST" : "GET",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, unknown>;
+    return data?.ok ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function syncTelegramBotForUser(
+  supabaseUrl: string,
+  serviceKey: string,
+  userId: string,
+  notifyOnLink: boolean
+): Promise<{ configured: boolean; linked: boolean; chat_id: string | null }> {
+  const botToken = (Deno.env.get("TELEGRAM_BOT_TOKEN") ?? "").trim();
+  const userRes = await sbRest(supabaseUrl, serviceKey, `users?id=eq.${userId}&select=telegram_chat_id&limit=1`);
+  const userRows = userRes.ok ? ((await userRes.json()) as Array<{ telegram_chat_id: string | null }>) : [];
+  const existingChatId = userRows?.[0]?.telegram_chat_id ?? null;
+  if (!botToken) {
+    return { configured: false, linked: Boolean(existingChatId), chat_id: existingChatId };
+  }
+
+  const updates = await telegramBotApi(botToken, "getUpdates?limit=100");
+  const list = Array.isArray(updates?.result) ? (updates.result as Array<Record<string, unknown>>) : [];
+  let matchedChatId: string | null = null;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const msg = (list[i].message ?? list[i].edited_message) as Record<string, unknown> | undefined;
+    const text = String(msg?.text ?? "").trim();
+    if (!text.startsWith("/start")) continue;
+    const parts = text.split(/\s+/);
+    if (parts.length >= 2 && parts[1] === userId) {
+      const chatId = (msg?.chat as Record<string, unknown> | undefined)?.id;
+      if (chatId !== undefined && chatId !== null) {
+        matchedChatId = String(chatId);
+        break;
+      }
+    }
+  }
+
+  if (matchedChatId && matchedChatId !== existingChatId) {
+    await sbRest(supabaseUrl, serviceKey, `users?id=eq.${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ telegram_chat_id: matchedChatId }),
+    });
+    if (notifyOnLink) {
+      await telegramBotApi(botToken, "sendMessage", {
+        chat_id: matchedChatId,
+        text: "✅ Job Monitor connected! High-scoring matching jobs will appear here too.",
+      });
+    }
+    return { configured: true, linked: true, chat_id: matchedChatId };
+  }
+
+  return {
+    configured: true,
+    linked: Boolean(matchedChatId || existingChatId),
+    chat_id: matchedChatId || existingChatId,
+  };
+}
+
 async function callGemini(prompt: string, schema: unknown): Promise<Record<string, unknown>> {
   const apiKey = Deno.env.get("GEMINI_API_KEY") ?? "";
   if (!apiKey) throw new Error("GEMINI_API_KEY secret is not configured in Supabase Edge Functions.");
@@ -339,32 +411,223 @@ async function readLimitedText(res: Response, maxBytes: number): Promise<string>
   return new TextDecoder().decode(combined);
 }
 
-async function probeAts(careersUrl: string): Promise<{ type: string; slug: string; host?: string } | null> {
-  const direct = detectAts(careersUrl);
-  if (direct) return direct;
-  try {
-    const res = await fetch(careersUrl, {
-      headers: { "User-Agent": "JobMonitorBot/1.0 (+https://github.com/mishraji900/Jobtracker)" },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!res.ok) return null;
-    const html = await readLimitedText(res, 65536);
-    const embedMatches = html.match(
-      /https?:\/\/(?:(?:boards|job-boards(?:\.eu)?)\.greenhouse\.io|jobs(?:\.eu)?\.lever\.co|jobs\.ashbyhq\.com|apply\.workable\.com)[^\s"'<>]+/gi
-    );
-    for (const candidate of embedMatches ?? []) {
-      const detected = detectAts(candidate);
-      if (detected) return detected;
+function extractJsonLdJobs(companyName: string, html: string, baseUrl: string): JobItem[] {
+  const jobs: JobItem[] = [];
+  const scripts = html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
+  for (const m of scripts) {
+    try {
+      const parsed = JSON.parse(m[1].trim());
+      const nodes: Array<Record<string, unknown>> = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.["@graph"])
+          ? parsed["@graph"]
+          : [parsed];
+      for (const n of nodes) {
+        const t = n?.["@type"];
+        const isJob = t === "JobPosting" || (Array.isArray(t) && t.includes("JobPosting"));
+        if (!isJob || !n.title) continue;
+        let url = String(n.url ?? n.sameAs ?? baseUrl);
+        try {
+          url = new URL(url, baseUrl).toString();
+        } catch {
+          // keep raw
+        }
+        const locObj = n.jobLocation as Record<string, unknown> | Array<Record<string, unknown>> | undefined;
+        const firstLoc = Array.isArray(locObj) ? locObj[0] : locObj;
+        const addr = (firstLoc?.address as Record<string, unknown> | undefined) ?? {};
+        const location =
+          [addr.addressLocality, addr.addressRegion, addr.addressCountry].filter(Boolean).join(", ") ||
+          (n.jobLocationType === "TELECOMMUTE" ? "Remote" : "");
+        jobs.push({
+          source: "custom_html",
+          company: companyName,
+          title: normalizeText(String(n.title)),
+          location,
+          url,
+          description: stripHtml(String(n.description ?? "")),
+          posted_at: sanitizePostedAt(n.datePosted),
+        });
+      }
+    } catch {
+      // Ignore malformed JSON-LD script blocks
     }
-  } catch {
-    // Non-ATS or unreachable careers page falls back to the background Python Playwright runner.
   }
-  return null;
+  return jobs;
 }
 
-async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<JobItem[] | null> {
-  const ats = await probeAts(careersUrl);
-  if (!ats) return null;
+function extractHtmlAnchorJobs(companyName: string, html: string, baseUrl: string): JobItem[] {
+  const jobs: JobItem[] = [];
+  const seen = new Set<string>();
+  const anchors = html.matchAll(/<a\b[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi);
+  for (const m of anchors) {
+    const rawHref = m[1].trim();
+    if (/^(?:javascript:|mailto:|tel:)/i.test(rawHref)) continue;
+    let absUrl: string;
+    try {
+      absUrl = new URL(rawHref, baseUrl).toString();
+    } catch {
+      continue;
+    }
+    const lowerUrl = absUrl.toLowerCase();
+    if (
+      lowerUrl === baseUrl.toLowerCase() ||
+      !/(?:\/job\/|\/jobs\/|\/opening|\/position|\/requisition|\/vacancy|jobid=|gh_jid=|lever-origin)/i.test(lowerUrl)
+    ) {
+      continue;
+    }
+    const title = normalizeText(m[2].replace(/<[^>]+>/g, " "));
+    if (title.length < 6 || title.length > 140 || /^(?:apply|view|learn more|jobs|careers|see all)$/i.test(title)) {
+      continue;
+    }
+    if (seen.has(absUrl)) continue;
+    seen.add(absUrl);
+    jobs.push({
+      source: "custom_html",
+      company: companyName,
+      title,
+      location: "",
+      url: absUrl,
+      description: title,
+      posted_at: null,
+    });
+    if (jobs.length >= 40) break;
+  }
+  return jobs;
+}
+
+function parseTelegramPublicHtml(html: string, channelUsername: string): JobItem[] {
+  const jobs: JobItem[] = [];
+  const postChunks = html.split(`data-post="`).slice(1);
+  for (const chunk of postChunks.slice(-20)) {
+    const postIdMatch = chunk.match(/^([^"]+)"/);
+    const postId = postIdMatch?.[1] ?? channelUsername;
+    const textMatch = chunk.match(/tgme_widget_message_text[^>]*>([\s\S]*?)<\/div>/i);
+    if (!textMatch) continue;
+    const bodyHtml = textMatch[1];
+    const bolds = Array.from(bodyHtml.matchAll(/<b[^>]*>([\s\S]*?)<\/b>/gi))
+      .map((b) => normalizeText(b[1].replace(/<[^>]+>/g, " ")))
+      .filter((t) => t.length > 1 && !/^(?:salary|location|mode|level|stipend|apply|link|experience):?$/i.test(t));
+
+    const extLinks = Array.from(bodyHtml.matchAll(/<a\b[^>]*href=["'](https?:\/\/[^"']+)["']/gi))
+      .map((a) => a[1].trim())
+      .filter((u) => !/^https?:\/\/(?:t\.me|telegram\.me)\//i.test(u));
+
+    const plain = stripHtml(bodyHtml.replace(/<br\s*\/?>/gi, "\n"));
+    if (!plain) continue;
+    const looksLikeJob =
+      extLinks.length > 0 ||
+      /\b(?:hiring|engineer|developer|analyst|intern|scientist|manager|architect|consultant|role|job|apply)\b/i.test(plain);
+    if (!looksLikeJob) continue;
+
+    const lines = plain.split("\n").map((l) => l.trim()).filter(Boolean);
+    const company = bolds[0] || lines[0]?.slice(0, 80) || `@${channelUsername}`;
+    const title = bolds[1] || lines[1]?.slice(0, 120) || lines[0]?.slice(0, 120) || "Job Opening";
+    const locMatch = plain.match(/Location:\s*([^\n]+)/i);
+    const timeMatch = chunk.match(/<time[^>]*datetime=["']([^"']+)["']/i);
+    const applyUrl = extLinks[0] || `https://t.me/${postId}`;
+
+    jobs.push({
+      source: "telegram",
+      company: company.slice(0, 120),
+      title: title.slice(0, 160),
+      location: locMatch?.[1]?.trim() ?? "",
+      url: applyUrl,
+      description: plain,
+      posted_at: sanitizePostedAt(timeMatch?.[1]),
+    });
+  }
+  return jobs;
+}
+
+async function fetchPublicTelegramChannels(handles: string[]): Promise<JobItem[]> {
+  const publicUsers = handles
+    .map((h) => h.trim().replace(/^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?/i, "").replace(/^@/, "").split("/")[0])
+    .filter((u) => u && !/^-?\d+$/.test(u))
+    .slice(0, 15);
+  if (publicUsers.length === 0) return [];
+
+  const results = await Promise.allSettled(
+    publicUsers.map(async (username) => {
+      const res = await fetch(`https://t.me/s/${encodeURIComponent(username)}`, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return [] as JobItem[];
+      const html = await readLimitedText(res, 160000);
+      return parseTelegramPublicHtml(html, username);
+    })
+  );
+
+  const out: JobItem[] = [];
+  for (const r of results) {
+    if (r.status === "fulfilled") out.push(...r.value);
+  }
+  return out;
+}
+
+async function triggerGitHubScanWorkflow(): Promise<{ configured: boolean; triggered: boolean }> {
+  const token = (Deno.env.get("GITHUB_ACTIONS_TOKEN") ?? "").trim();
+  if (!token) return { configured: false, triggered: false };
+  const repo = (Deno.env.get("GITHUB_REPO") ?? "mishraji900/Jobtracker").trim();
+  const ref = (Deno.env.get("GITHUB_REF") ?? "main").trim();
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/scan.yml/dispatches`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "JobMonitorEdge/1.0",
+      },
+      body: JSON.stringify({ ref, inputs: { mode: "scan" } }),
+      signal: AbortSignal.timeout(3500),
+    });
+    return { configured: true, triggered: res.ok };
+  } catch {
+    return { configured: true, triggered: false };
+  }
+}
+
+async function fetchAtsOrCustomJobs(
+  companyName: string,
+  careersUrl: string
+): Promise<{ jobs: JobItem[]; mode: "ats" | "html" | "needs_browser" }> {
+  let ats = detectAts(careersUrl);
+  let customHtml = "";
+
+  if (!ats) {
+    try {
+      const res = await fetch(careersUrl, {
+        headers: { "User-Agent": "JobMonitorBot/1.0 (+https://github.com/mishraji900/Jobtracker)" },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) {
+        customHtml = await readLimitedText(res, 131072);
+        const embedMatches = customHtml.match(
+          /https?:\/\/(?:(?:boards|job-boards(?:\.eu)?)\.greenhouse\.io|jobs(?:\.eu)?\.lever\.co|jobs\.ashbyhq\.com|apply\.workable\.com)[^\s"'<>]+/gi
+        );
+        for (const candidate of embedMatches ?? []) {
+          const detected = detectAts(candidate);
+          if (detected) {
+            ats = detected;
+            break;
+          }
+        }
+      }
+    } catch {
+      // Blocked or timed out custom page needs Playwright browser runner.
+    }
+  }
+
+  if (!ats) {
+    if (customHtml) {
+      const ldJobs = extractJsonLdJobs(companyName, customHtml, careersUrl);
+      if (ldJobs.length > 0) return { jobs: ldJobs, mode: "html" };
+      const anchorJobs = extractHtmlAnchorJobs(companyName, customHtml, careersUrl);
+      if (anchorJobs.length > 0) return { jobs: anchorJobs, mode: "html" };
+    }
+    return { jobs: [], mode: "needs_browser" };
+  }
 
   if (ats.type === "greenhouse") {
     // Fetch lightweight list (no ?content=true) to stay well within Edge Function CPU/memory limits.
@@ -372,9 +635,9 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
       `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(ats.slug)}/jobs`,
       { signal: AbortSignal.timeout(4500) }
     );
-    if (!r.ok) return [];
+    if (!r.ok) return { jobs: [], mode: "ats" };
     const data = await r.json();
-    return (data.jobs ?? []).map((j: Record<string, unknown>) => ({
+    const jobs = (data.jobs ?? []).map((j: Record<string, unknown>) => ({
       source: "greenhouse",
       company: companyName,
       title: String(j.title ?? ""),
@@ -386,6 +649,7 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
         : undefined,
       posted_at: sanitizePostedAt(j.first_published ?? j.updated_at),
     }));
+    return { jobs, mode: "ats" };
   }
 
   if (ats.type === "lever") {
@@ -393,9 +657,9 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
     const r = await fetch(`https://${ats.host}/v0/postings/${encodeURIComponent(ats.slug)}?mode=json&limit=40`, {
       signal: AbortSignal.timeout(9000),
     });
-    if (!r.ok) return [];
+    if (!r.ok) return { jobs: [], mode: "ats" };
     const list = await r.json();
-    return (Array.isArray(list) ? list : []).map((j: Record<string, unknown>) => ({
+    const jobs = (Array.isArray(list) ? list : []).map((j: Record<string, unknown>) => ({
       source: "lever",
       company: companyName,
       title: String(j.text ?? ""),
@@ -405,15 +669,16 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
       rawHtml: j.descriptionPlain ? undefined : String(j.description ?? "").slice(0, 6000),
       posted_at: typeof j.createdAt === "number" ? new Date(j.createdAt).toISOString() : null,
     }));
+    return { jobs, mode: "ats" };
   }
 
   if (ats.type === "ashby") {
     const r = await fetch(`https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(ats.slug)}`, {
       signal: AbortSignal.timeout(4500),
     });
-    if (!r.ok) return [];
+    if (!r.ok) return { jobs: [], mode: "ats" };
     const data = await r.json();
-    return (data.jobs ?? [])
+    const jobs = (data.jobs ?? [])
       .filter((j: Record<string, unknown>) => j.isListed !== false)
       .map((j: Record<string, unknown>) => ({
         source: "ashby",
@@ -425,6 +690,7 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
         rawHtml: j.descriptionPlain ? undefined : String(j.descriptionHtml ?? "").slice(0, 6000),
         posted_at: sanitizePostedAt(j.publishedAt),
       }));
+    return { jobs, mode: "ats" };
   }
 
   if (ats.type === "workable") {
@@ -432,9 +698,9 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
       `https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(ats.slug)}?details=true`,
       { signal: AbortSignal.timeout(4500) }
     );
-    if (!r.ok) return [];
+    if (!r.ok) return { jobs: [], mode: "ats" };
     const data = await r.json();
-    return (data.jobs ?? []).map((j: Record<string, unknown>) => ({
+    const jobs = (data.jobs ?? []).map((j: Record<string, unknown>) => ({
       source: "workable",
       company: companyName,
       title: String(j.title ?? ""),
@@ -444,9 +710,10 @@ async function fetchAtsJobs(companyName: string, careersUrl: string): Promise<Jo
       rawHtml: String(j.description ?? "").slice(0, 6000),
       posted_at: sanitizePostedAt(j.published_on),
     }));
+    return { jobs, mode: "ats" };
   }
 
-  return null;
+  return { jobs: [], mode: "needs_browser" };
 }
 
 function tokenize(text: string): Set<string> {
@@ -550,40 +817,58 @@ Deno.serve(async (req) => {
       return jsonResponse(out);
     }
 
+    if (action === "sync_telegram") {
+      const tgOut = await syncTelegramBotForUser(supabaseUrl, serviceKey, userId, true);
+      return jsonResponse(tgOut);
+    }
+
     if (action !== "scan_now") {
       return jsonResponse({ error: `Unsupported action: ${action}` }, 400);
     }
 
-    const { profile } = await parseResumeForUser(supabaseUrl, serviceKey, userId);
+    const [{ profile }, tgLink] = await Promise.all([
+      parseResumeForUser(supabaseUrl, serviceKey, userId),
+      syncTelegramBotForUser(supabaseUrl, serviceKey, userId, true),
+    ]);
 
     const [compRes, setRes, chRes] = await Promise.all([
       sbRest(supabaseUrl, serviceKey, `companies?user_id=eq.${userId}&select=name,careers_url`),
-      sbRest(supabaseUrl, serviceKey, `settings?user_id=eq.${userId}&select=min_score&limit=1`),
-      sbRest(supabaseUrl, serviceKey, `channels?user_id=eq.${userId}&select=id`),
+      sbRest(supabaseUrl, serviceKey, `settings?user_id=eq.${userId}&select=min_score,channels_enabled&limit=1`),
+      sbRest(supabaseUrl, serviceKey, `channels?user_id=eq.${userId}&select=id,handle`),
     ]);
     const companies = (await compRes.json()) as Array<{ name: string; careers_url: string }>;
-    const settingsRows = (await setRes.json()) as Array<{ min_score: number }>;
-    const channels = (await chRes.json()) as Array<{ id: string }>;
+    const settingsRows = (await setRes.json()) as Array<{ min_score: number; channels_enabled?: string[] }>;
+    const channels = (await chRes.json()) as Array<{ id: string; handle: string }>;
     const minScore = Number(settingsRows?.[0]?.min_score ?? 80);
+    const telegramDigestEnabled = (settingsRows?.[0]?.channels_enabled ?? []).includes("telegram");
 
     const fetchedJobs: JobItem[] = [];
     let nonAtsSkipped = 0;
 
+    // Fetch companies (ATS, embedded ATS, JSON-LD, or static HTML links) plus public t.me/s/ channels concurrently.
+    const tgPublicPromise = fetchPublicTelegramChannels(channels.map((c) => c.handle));
     for (let i = 0; i < companies.length; i += 5) {
       const batch = companies.slice(i, i + 5);
-      const results = await Promise.allSettled(batch.map((c) => fetchAtsJobs(c.name, c.careers_url)));
+      const results = await Promise.allSettled(batch.map((c) => fetchAtsOrCustomJobs(c.name, c.careers_url)));
       for (const r of results) {
-        if (r.status !== "fulfilled" || r.value === null) {
+        if (r.status !== "fulfilled" || r.value.mode === "needs_browser") {
           nonAtsSkipped++;
         } else {
-          fetchedJobs.push(...r.value);
+          fetchedJobs.push(...r.value.jobs);
         }
       }
     }
+    fetchedJobs.push(...(await tgPublicPromise));
 
-    // Query recent (last 7 days) shared jobs scoped to user's companies/telegram so huge boards don't starve others.
+    // Trigger background Playwright + Telethon workflow immediately if any JS/protected site or channel needs it.
+    const bgRunnerPromise =
+      nonAtsSkipped > 0 || channels.length > 0
+        ? triggerGitHubScanWorkflow()
+        : Promise.resolve({ configured: false, triggered: false });
+
+    // Query recent (last 7 days) shared jobs scoped to all user's companies and telegram channels.
     const orFilters: string[] = [];
-    for (const c of companies.slice(0, 20)) {
+    for (const c of companies) {
       const safe = c.name.trim().replace(/[%*()"',]/g, "");
       if (safe) orFilters.push(`company.ilike."${safe}"`);
     }
@@ -617,11 +902,19 @@ Deno.serve(async (req) => {
 
     const rawSurvivors = prefilterJobs(deduped, profile);
     if (rawSurvivors.length === 0) {
+      const bgRunner = await bgRunnerPromise;
       return jsonResponse({
         jobs_scanned: deduped.length,
         prefiltered_count: 0,
         matches_saved: 0,
+        companies_checked: companies.length,
+        ats_live_count: Math.max(0, companies.length - nonAtsSkipped),
         non_ats_skipped: nonAtsSkipped,
+        channels_checked: channels.length,
+        telegram_linked: tgLink.linked,
+        telegram_notified: 0,
+        background_runner_configured: bgRunner.configured,
+        background_runner_triggered: bgRunner.triggered,
       });
     }
 
@@ -651,6 +944,26 @@ Deno.serve(async (req) => {
           }
         } else if (!s.job.description && s.job.rawHtml) {
           s.job.description = stripHtml(s.job.rawHtml);
+        } else if (
+          !s.job.id &&
+          s.job.source === "telegram" &&
+          /^https?:\/\//i.test(s.job.url) &&
+          !/linkedin\.com|t\.me|telegram\.me/i.test(s.job.url)
+        ) {
+          try {
+            const dr = await fetch(s.job.url, {
+              headers: { "User-Agent": "JobMonitorBot/1.0 (+https://github.com/mishraji900/Jobtracker)" },
+              signal: AbortSignal.timeout(3500),
+            });
+            if (dr.ok) {
+              const body = stripHtml(await readLimitedText(dr, 40960));
+              if (body.length > 80) {
+                s.job.description = `${s.job.description}\n\n${body}`.slice(0, 1800);
+              }
+            }
+          } catch {
+            s.job.description = normalizeText(s.job.description).slice(0, 1800);
+          }
         } else if (s.job.description) {
           s.job.description = normalizeText(s.job.description).slice(0, 1800);
         }
@@ -714,6 +1027,7 @@ Deno.serve(async (req) => {
       .slice(0, 6);
 
     const matchesToUpsert: Array<Record<string, unknown>> = [];
+    const matchPreviews: Array<{ company: string; title: string; score: number; level: string; url: string }> = [];
     const seenMatchJobIds = new Set<string>();
     for (let i = 0; i < toScore.length; i += 6) {
       const chunk = toScore.slice(i, i + 6);
@@ -750,6 +1064,7 @@ Deno.serve(async (req) => {
         const jobId = hashToId.get(item.hash);
         if (!jobId || seenMatchJobIds.has(jobId)) continue;
         seenMatchJobIds.add(jobId);
+        const level = r.level === "above" || r.level === "same" ? String(r.level) : item.level;
         matchesToUpsert.push({
           user_id: userId,
           job_id: jobId,
@@ -757,9 +1072,34 @@ Deno.serve(async (req) => {
           matched_skills: r.matched_skills ?? [],
           missing_skills: r.missing_skills ?? [],
           resume_edits: r.resume_edits_to_reach_90 ?? [],
-          level: r.level === "above" || r.level === "same" ? r.level : item.level,
+          level,
           notified: false,
         });
+        matchPreviews.push({
+          company: item.job.company,
+          title: item.job.title,
+          score,
+          level,
+          url: item.job.url,
+        });
+      }
+    }
+
+    let telegramNotified = 0;
+    const botToken = (Deno.env.get("TELEGRAM_BOT_TOKEN") ?? "").trim();
+    if (matchesToUpsert.length > 0 && telegramDigestEnabled && botToken && tgLink.chat_id) {
+      const lines = matchPreviews.map(
+        (m, idx) =>
+          `${idx + 1}. ${m.title} — ${m.company} (${m.score}/100${m.level === "above" ? ", Level-Up" : ""})\n${m.url}`
+      );
+      const sent = await telegramBotApi(botToken, "sendMessage", {
+        chat_id: tgLink.chat_id,
+        text: `Job Monitor (${matchPreviews.length} valid match${matchPreviews.length === 1 ? "" : "es"}):\n\n${lines.join("\n\n")}`,
+        disable_web_page_preview: true,
+      });
+      if (sent) {
+        telegramNotified = matchesToUpsert.length;
+        for (const row of matchesToUpsert) row.notified = true;
       }
     }
 
@@ -774,11 +1114,20 @@ Deno.serve(async (req) => {
       }
     }
 
+    const bgRunner = await bgRunnerPromise;
+
     return jsonResponse({
       jobs_scanned: deduped.length,
       prefiltered_count: toScore.length,
       matches_saved: matchesToUpsert.length,
+      companies_checked: companies.length,
+      ats_live_count: Math.max(0, companies.length - nonAtsSkipped),
       non_ats_skipped: nonAtsSkipped,
+      channels_checked: channels.length,
+      telegram_linked: tgLink.linked,
+      telegram_notified: telegramNotified,
+      background_runner_configured: bgRunner.configured,
+      background_runner_triggered: bgRunner.triggered,
     });
   } catch (err) {
     return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
