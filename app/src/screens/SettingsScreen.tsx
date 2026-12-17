@@ -188,14 +188,22 @@ export function SettingsScreen({ userId }: { userId: string }) {
             <Label htmlFor="tg-chat-id">Telegram App Alerts (Optional)</Label>
             <div className="flex flex-wrap items-center gap-2 pb-1">
               {botUsername && (
-                <a
-                  href={`https://t.me/${botUsername}?start=${userId}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex h-8 items-center rounded-md border bg-secondary px-3 text-xs font-medium hover:bg-secondary/80"
-                >
-                  Connect Telegram App (@{botUsername})
-                </a>
+                <>
+                  <a
+                    href={`tg://resolve?domain=${botUsername}&start=${userId}`}
+                    className="inline-flex h-8 items-center rounded-md border bg-secondary px-3 text-xs font-medium hover:bg-secondary/80"
+                  >
+                    Connect Telegram App (@{botUsername})
+                  </a>
+                  <a
+                    href={`https://web.telegram.org/k/#@${botUsername}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium hover:bg-secondary/60"
+                  >
+                    Open Telegram Web
+                  </a>
+                </>
               )}
               <Button
                 type="button"
@@ -216,8 +224,9 @@ export function SettingsScreen({ userId }: { userId: string }) {
               </p>
             ) : (
               <p className="text-xs text-muted-foreground">
-                Tap <strong>Connect Telegram App</strong> and press Start — or from Telegram on your phone, message{" "}
-                <code>{botUsername ? `@${botUsername}` : "the bot"}</code> with <code>/start {userId}</code> — then click{" "}
+                Tap <strong>Connect Telegram App</strong> (launches Telegram directly, bypassing blocked <code>t.me</code> links) and press Start — or click{" "}
+                <strong>Copy /start command</strong> and send <code>/start {userId}</code> to{" "}
+                <code>{botUsername ? `@${botUsername}` : "the bot"}</code> in Telegram Web/phone — then click{" "}
                 <strong>Check Bot Connection</strong>.
               </p>
             )}
