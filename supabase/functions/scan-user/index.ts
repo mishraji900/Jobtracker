@@ -176,11 +176,11 @@ function sanitizePostedAt(val: unknown): string | null {
   return Number.isNaN(parsed) ? null : val.trim();
 }
 
-async function telegramBotApi(
+async function telegramBotApiRaw(
   botToken: string,
   method: string,
   body?: Record<string, unknown>
-): Promise<Record<string, unknown> | null> {
+): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null; description?: string }> {
   try {
     const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: body ? "POST" : "GET",
@@ -188,63 +188,161 @@ async function telegramBotApi(
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as Record<string, unknown>;
-    return data?.ok ? data : null;
-  } catch {
-    return null;
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        data,
+        description: String(data?.description ?? `Telegram HTTP ${res.status}`),
+      };
+    }
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      description: err instanceof Error ? err.message : "Telegram request failed",
+    };
   }
 }
+
+async function telegramBotApi(
+  botToken: string,
+  method: string,
+  body?: Record<string, unknown>
+): Promise<Record<string, unknown> | null> {
+  const res = await telegramBotApiRaw(botToken, method, body);
+  return res.ok ? res.data : null;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function syncTelegramBotForUser(
   supabaseUrl: string,
   serviceKey: string,
   userId: string,
-  notifyOnLink: boolean
-): Promise<{ configured: boolean; linked: boolean; chat_id: string | null }> {
+  notifyOnLink: boolean,
+  includeBotInfo = false
+): Promise<{
+  configured: boolean;
+  linked: boolean;
+  chat_id: string | null;
+  bot_username: string | null;
+  telegram_error: string | null;
+}> {
   const botToken = (Deno.env.get("TELEGRAM_BOT_TOKEN") ?? "").trim();
   const userRes = await sbRest(supabaseUrl, serviceKey, `users?id=eq.${userId}&select=telegram_chat_id&limit=1`);
   const userRows = userRes.ok ? ((await userRes.json()) as Array<{ telegram_chat_id: string | null }>) : [];
   const existingChatId = userRows?.[0]?.telegram_chat_id ?? null;
   if (!botToken) {
-    return { configured: false, linked: Boolean(existingChatId), chat_id: existingChatId };
+    return {
+      configured: false,
+      linked: Boolean(existingChatId),
+      chat_id: existingChatId,
+      bot_username: null,
+      telegram_error: "TELEGRAM_BOT_TOKEN is not set in Supabase Edge Function Secrets.",
+    };
   }
 
-  const updates = await telegramBotApi(botToken, "getUpdates?limit=100");
-  const list = Array.isArray(updates?.result) ? (updates.result as Array<Record<string, unknown>>) : [];
-  let matchedChatId: string | null = null;
-  for (let i = list.length - 1; i >= 0; i--) {
-    const msg = (list[i].message ?? list[i].edited_message) as Record<string, unknown> | undefined;
-    const text = String(msg?.text ?? "").trim();
-    if (!text.startsWith("/start")) continue;
-    const parts = text.split(/\s+/);
-    if (parts.length >= 2 && parts[1] === userId) {
-      const chatId = (msg?.chat as Record<string, unknown> | undefined)?.id;
-      if (chatId !== undefined && chatId !== null) {
-        matchedChatId = String(chatId);
-        break;
-      }
+  let botUsername: string | null = null;
+  if (includeBotInfo) {
+    const meRes = await telegramBotApiRaw(botToken, "getMe");
+    if (!meRes.ok) {
+      return {
+        configured: true,
+        linked: Boolean(existingChatId),
+        chat_id: existingChatId,
+        bot_username: null,
+        telegram_error: meRes.description ?? "Failed to reach Telegram Bot API (check TELEGRAM_BOT_TOKEN).",
+      };
+    }
+    const meResult = meRes.data?.result as Record<string, unknown> | undefined;
+    if (meResult?.username) {
+      botUsername = String(meResult.username).replace(/^@/, "");
     }
   }
 
+  let matchedChatId: string | null = null;
+  let offset: number | undefined = undefined;
+  let telegramError: string | null = null;
+  for (let page = 0; page < 5; page++) {
+    const path = offset !== undefined ? `getUpdates?limit=100&offset=${offset}` : "getUpdates?limit=100";
+    const updRes = await telegramBotApiRaw(botToken, path);
+    if (!updRes.ok) {
+      telegramError = updRes.description ?? "Failed to read Telegram bot updates.";
+      break;
+    }
+    const list = Array.isArray(updRes.data?.result) ? (updRes.data.result as Array<Record<string, unknown>>) : [];
+    const discoveredLinks = new Map<string, string>();
+    for (const item of list) {
+      const msg = (item.message ?? item.edited_message) as Record<string, unknown> | undefined;
+      const text = String(msg?.text ?? "").trim();
+      const chatId = (msg?.chat as Record<string, unknown> | undefined)?.id;
+      if (chatId === undefined || chatId === null || !text) continue;
+      let candidateUid: string | null = null;
+      if (/^\/start(?:@\S+)?\s+/i.test(text)) {
+        const parts = text.split(/\s+/);
+        if (parts.length >= 2 && UUID_RE.test(parts[1])) candidateUid = parts[1];
+      } else if (UUID_RE.test(text)) {
+        candidateUid = text;
+      }
+      if (candidateUid) {
+        discoveredLinks.set(candidateUid, String(chatId));
+      }
+    }
+
+    if (discoveredLinks.has(userId)) {
+      matchedChatId = discoveredLinks.get(userId) ?? null;
+    }
+
+    // Persist any other pending /start <uuid> links if queue is full so advancing offset never drops users.
+    if (list.length < 100) break;
+    for (const [uid, cid] of discoveredLinks.entries()) {
+      if (uid !== userId) {
+        await sbRest(supabaseUrl, serviceKey, "users?on_conflict=id", {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates" },
+          body: JSON.stringify({ id: uid, telegram_chat_id: cid }),
+        });
+      }
+    }
+    const lastId = Number(list[list.length - 1]?.update_id ?? 0);
+    if (!lastId) break;
+    offset = lastId + 1;
+  }
+
   if (matchedChatId && matchedChatId !== existingChatId) {
-    await sbRest(supabaseUrl, serviceKey, `users?id=eq.${userId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ telegram_chat_id: matchedChatId }),
+    const saveRes = await sbRest(supabaseUrl, serviceKey, "users?on_conflict=id", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates" },
+      body: JSON.stringify({ id: userId, telegram_chat_id: matchedChatId }),
     });
+    if (!saveRes.ok) {
+      throw new Error(`Failed to save Telegram chat ID: ${await saveRes.text()}`);
+    }
     if (notifyOnLink) {
       await telegramBotApi(botToken, "sendMessage", {
         chat_id: matchedChatId,
         text: "✅ Job Monitor connected! High-scoring matching jobs will appear here too.",
       });
     }
-    return { configured: true, linked: true, chat_id: matchedChatId };
+    return {
+      configured: true,
+      linked: true,
+      chat_id: matchedChatId,
+      bot_username: botUsername,
+      telegram_error: null,
+    };
   }
 
   return {
     configured: true,
     linked: Boolean(matchedChatId || existingChatId),
     chat_id: matchedChatId || existingChatId,
+    bot_username: botUsername,
+    telegram_error: telegramError,
   };
 }
 
@@ -905,7 +1003,7 @@ Deno.serve(async (req) => {
     }
 
     if (action === "sync_telegram") {
-      const tgOut = await syncTelegramBotForUser(supabaseUrl, serviceKey, userId, true);
+      const tgOut = await syncTelegramBotForUser(supabaseUrl, serviceKey, userId, true, true);
       return jsonResponse(tgOut);
     }
 

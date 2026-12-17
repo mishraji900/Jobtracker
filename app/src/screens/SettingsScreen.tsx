@@ -12,6 +12,11 @@ export function SettingsScreen({ userId }: { userId: string }) {
   const [minScore, setMinScore] = useState(80);
   const [telegramEnabled, setTelegramEnabled] = useState(false);
   const [telegramChatId, setTelegramChatId] = useState("");
+  const [botUsername, setBotUsername] = useState(
+    String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME ?? "").replace(/^@/, "").trim()
+  );
+  const [botConfigured, setBotConfigured] = useState<boolean | null>(null);
+  const [copiedStartCmd, setCopiedStartCmd] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [checkingBot, setCheckingBot] = useState(false);
@@ -21,9 +26,10 @@ export function SettingsScreen({ userId }: { userId: string }) {
   useEffect(() => {
     let active = true;
     async function load() {
-      const [settingsRes, userRes] = await Promise.all([
+      const [settingsRes, userRes, botRes] = await Promise.all([
         supabase.from("settings").select("*").eq("user_id", userId).maybeSingle(),
         supabase.from("users").select("*").eq("id", userId).maybeSingle(),
+        supabase.functions.invoke("scan-user", { body: { action: "sync_telegram" } }).catch(() => ({ data: null })),
       ]);
       if (!active) return;
       if (settingsRes.error) setError(settingsRes.error.message);
@@ -37,6 +43,12 @@ export function SettingsScreen({ userId }: { userId: string }) {
       if (userRes.data) {
         const u = userRes.data as UserRow;
         setTelegramChatId(u.telegram_chat_id ?? "");
+      }
+      const botData = botRes?.data as Record<string, unknown> | null;
+      if (botData) {
+        if (typeof botData.configured === "boolean") setBotConfigured(botData.configured);
+        if (botData.bot_username) setBotUsername(String(botData.bot_username).replace(/^@/, "").trim());
+        if (botData.chat_id) setTelegramChatId(String(botData.chat_id));
       }
       setLoading(false);
     }
@@ -67,8 +79,10 @@ export function SettingsScreen({ userId }: { userId: string }) {
           .then((r) => r.error),
         supabase
           .from("users")
-          .update({ telegram_chat_id: telegramChatId.trim() || null })
-          .eq("id", userId)
+          .upsert(
+            { id: userId, telegram_chat_id: telegramChatId.trim() || null },
+            { onConflict: "id" }
+          )
           .then((r) => r.error),
       ]);
       if (sErr) throw sErr;
@@ -91,18 +105,34 @@ export function SettingsScreen({ userId }: { userId: string }) {
       });
       if (fnErr) throw new Error(await extractEdgeFunctionError(fnErr, "Bot check failed."));
       if (data?.error) throw new Error(String(data.error));
+      if (typeof data?.configured === "boolean") setBotConfigured(data.configured);
+      if (data?.bot_username) setBotUsername(String(data.bot_username).replace(/^@/, "").trim());
       if (!data?.configured) {
         setError("TELEGRAM_BOT_TOKEN is not set in Supabase Edge Function Secrets yet.");
+      } else if (data?.telegram_error) {
+        setError(String(data.telegram_error));
       } else if (data?.chat_id) {
         setTelegramChatId(String(data.chat_id));
         setStatus(`Telegram bot linked (Chat ID: ${String(data.chat_id)}).`);
       } else {
-        setError("No /start link found yet. Tap Connect Telegram App, press Start in Telegram, then click Check Bot Connection again.");
+        setError(
+          `No /start link found yet. Open @${botUsername || "your bot"} in Telegram (phone or laptop), send "/start ${userId}", then click Check Bot Connection again.`
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to verify Telegram bot connection.");
     } finally {
       setCheckingBot(false);
+    }
+  }
+
+  async function handleCopyStartCommand() {
+    try {
+      await navigator.clipboard.writeText(`/start ${userId}`);
+      setCopiedStartCmd(true);
+      window.setTimeout(() => setCopiedStartCmd(false), 2000);
+    } catch {
+      setError("Could not copy automatically — please copy the /start command manually.");
     }
   }
 
@@ -156,29 +186,40 @@ export function SettingsScreen({ userId }: { userId: string }) {
 
           <div className="space-y-2">
             <Label htmlFor="tg-chat-id">Telegram App Alerts (Optional)</Label>
-            {import.meta.env.VITE_TELEGRAM_BOT_USERNAME && (
-              <div className="flex flex-wrap items-center gap-2 pb-1">
+            <div className="flex flex-wrap items-center gap-2 pb-1">
+              {botUsername && (
                 <a
-                  href={`https://t.me/${String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME).replace(/^@/, "")}?start=${userId}`}
+                  href={`https://t.me/${botUsername}?start=${userId}`}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex h-8 items-center rounded-md border bg-secondary px-3 text-xs font-medium hover:bg-secondary/80"
                 >
-                  Connect Telegram App (@{String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME).replace(/^@/, "")})
+                  Connect Telegram App (@{botUsername})
                 </a>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleCheckBotConnection}
-                  disabled={checkingBot}
-                >
-                  {checkingBot ? "Checking..." : "Check Bot Connection"}
-                </Button>
-                <span className="text-xs text-muted-foreground">
-                  Tap Start in Telegram, then click Check Bot Connection.
-                </span>
-              </div>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={handleCheckBotConnection}
+                disabled={checkingBot}
+              >
+                {checkingBot ? "Checking..." : "Check Bot Connection"}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={handleCopyStartCommand}>
+                {copiedStartCmd ? "Copied /start command!" : "Copy /start command"}
+              </Button>
+            </div>
+            {botConfigured === false ? (
+              <p className="text-xs text-destructive">
+                Telegram bot is not configured on the backend (set <code>TELEGRAM_BOT_TOKEN</code> in Supabase Edge Function Secrets).
+              </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Tap <strong>Connect Telegram App</strong> and press Start — or from Telegram on your phone, message{" "}
+                <code>{botUsername ? `@${botUsername}` : "the bot"}</code> with <code>/start {userId}</code> — then click{" "}
+                <strong>Check Bot Connection</strong>.
+              </p>
             )}
             <Input
               id="tg-chat-id"
